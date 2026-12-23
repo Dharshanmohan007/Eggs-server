@@ -1,38 +1,52 @@
+import env from "./config/env.js";
+import connectDatabase, { disconnectDatabase } from "./config/db.js";
+import app from "./app.js";
+import {
+  startAssignmentExpiryWorker,
+  stopAssignmentExpiryWorker,
+} from "./jobs/assignmentExpiryWorker.js";
+import logger from "./utils/logger.js";
 
-import express from "express";
-import dotenv from "dotenv";
-import cors from "cors";
-import helmet from "helmet";
-import connectDatabase from "./config/db.js";
+let server;
 
-dotenv.config();
+const shutdown = async (signal) => {
+  logger.info({ signal }, "Shutdown signal received");
+  stopAssignmentExpiryWorker();
 
-const app = express();
+  if (server) {
+    await new Promise((resolve) => server.close(resolve));
+  }
 
-app.use(helmet());
+  await disconnectDatabase();
+  process.exit(0);
+};
 
-app.use(
-  cors({
-    origin: process.env.FRONTEND_URL || "http://localhost:5173",
-  })
-);
+process.on("SIGINT", () => {
+  shutdown("SIGINT");
+});
 
-app.use(express.json());
+process.on("SIGTERM", () => {
+  shutdown("SIGTERM");
+});
 
-app.get("/api/health", (req, res) => {
-  res.status(200).json({
-    success: true,
-    message: "Green Valley Eggs API is running",
-  });
+process.on("unhandledRejection", (reason) => {
+  logger.error({ err: reason }, "Unhandled promise rejection");
+});
+
+process.on("uncaughtException", (error) => {
+  logger.fatal({ err: error }, "Uncaught exception");
+  process.exit(1);
 });
 
 const startServer = async () => {
   await connectDatabase();
+  startAssignmentExpiryWorker();
 
-  const PORT = process.env.PORT || 5000;
-
-  app.listen(PORT, () => {
-    console.log(`Green Valley Eggs server running on port ${PORT}`);
+  server = app.listen(env.PORT, () => {
+    logger.info(
+      { port: env.PORT, env: env.NODE_ENV },
+      "Green Valley Eggs server running"
+    );
   });
 };
 

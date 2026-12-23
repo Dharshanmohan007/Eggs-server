@@ -1,25 +1,52 @@
 
 import mongoose from "mongoose";
 import dns from "node:dns";
+import env from "./env.js";
+import logger from "../utils/logger.js";
 
 // Use Google DNS for MongoDB Atlas SRV lookups
 dns.setServers(["8.8.8.8", "8.8.4.4"]);
 
+const READY_STATE_LABELS = {
+  0: "disconnected",
+  1: "connected",
+  2: "connecting",
+  3: "disconnecting",
+};
+
+export const getDatabaseStatus = () => ({
+  readyState: mongoose.connection.readyState,
+  state: READY_STATE_LABELS[mongoose.connection.readyState] || "unknown",
+  name: mongoose.connection.name || null,
+});
+
 const connectDatabase = async () => {
   try {
-    if (!process.env.MONGODB_URI) {
+    if (!env.MONGODB_URI) {
       throw new Error("MONGODB_URI is missing from .env");
     }
 
-    await mongoose.connect(process.env.MONGODB_URI, {
+    await mongoose.connect(env.MONGODB_URI, {
       serverSelectionTimeoutMS: 15000,
     });
 
-    console.log("MongoDB connected successfully");
-    console.log(`Database: ${mongoose.connection.name}`);
+    logger.info(
+      {
+        database: mongoose.connection.name,
+        readyState: mongoose.connection.readyState,
+      },
+      "MongoDB connected successfully"
+    );
   } catch (error) {
-    console.error("MongoDB connection failed:", error.message);
+    logger.error({ err: error }, "MongoDB connection failed");
     process.exit(1);
+  }
+};
+
+export const disconnectDatabase = async () => {
+  if (mongoose.connection.readyState !== 0) {
+    await mongoose.disconnect();
+    logger.info("MongoDB connection closed");
   }
 };
 
