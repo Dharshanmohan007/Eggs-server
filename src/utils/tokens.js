@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
-import env from "../config/env.js";
+import env, { getAllowedOrigins } from "../config/env.js";
 import { parseDurationMs } from "./duration.js";
 
 export const ACCESS_COOKIE_NAME = "gve_access_token";
@@ -67,13 +67,37 @@ export const verifyAccessTokenIgnoringExpiration = (token) =>
 export const verifyRefreshToken = (token) =>
   jwt.verify(token, getRefreshSecret());
 
-export const resolveSameSitePolicy = () => env.COOKIE_SAME_SITE || "lax";
+const hasHttpsFrontendOrigin = (frontendUrl) =>
+  getAllowedOrigins(frontendUrl).some((origin) =>
+    origin.startsWith("https://")
+  );
 
-export const isCookieSecure = () => {
-  if (resolveSameSitePolicy() === "none") return true;
-  if (env.COOKIE_SECURE === "true") return true;
-  if (env.COOKIE_SECURE === "false") return false;
-  return env.NODE_ENV === "production";
+/**
+ * Resolves the SameSite cookie policy, defaulting to `none` for HTTPS/production cross-origin deployments.
+ */
+export const resolveSameSitePolicy = (targetEnv = env) => {
+  if (targetEnv.COOKIE_SAME_SITE) {
+    return targetEnv.COOKIE_SAME_SITE;
+  }
+  if (
+    targetEnv.NODE_ENV !== "test" &&
+    targetEnv.COOKIE_SECURE !== "false" &&
+    (targetEnv.NODE_ENV === "production" ||
+      hasHttpsFrontendOrigin(targetEnv.FRONTEND_URL))
+  ) {
+    return "none";
+  }
+  return "lax";
+};
+
+/**
+ * Determines whether auth and CSRF cookies require the `Secure` attribute.
+ */
+export const isCookieSecure = (targetEnv = env) => {
+  if (resolveSameSitePolicy(targetEnv) === "none") return true;
+  if (targetEnv.COOKIE_SECURE === "true") return true;
+  if (targetEnv.COOKIE_SECURE === "false") return false;
+  return targetEnv.NODE_ENV === "production";
 };
 
 export const buildCookieOptions = ({ maxAgeMs, path = "/" } = {}) => ({

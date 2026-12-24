@@ -7,7 +7,10 @@ import { z } from "zod";
 process.env.NODE_ENV = "test";
 process.env.FRONTEND_URL = "http://localhost:5173";
 
-const { validateEnv } = await import("../src/config/env.js");
+const { validateEnv, getAllowedOrigins } = await import("../src/config/env.js");
+const { resolveSameSitePolicy, isCookieSecure } = await import(
+  "../src/utils/tokens.js"
+);
 const { createApp } = await import("../src/app.js");
 const AppError = (await import("../src/utils/AppError.js")).default;
 const { errorHandler, notFoundHandler } = await import(
@@ -48,6 +51,49 @@ test("validateEnv accepts valid configuration and coerces PORT", () => {
 
   assert.equal(result.PORT, 5050);
   assert.equal(result.NODE_ENV, "development");
+});
+
+test("validateEnv accepts deployed FRONTEND_URL, rejects empty FRONTEND_URL, and normalizes origins", () => {
+  const result = validateEnv({
+    NODE_ENV: "development",
+    PORT: "5000",
+    MONGODB_URI: "mongodb://localhost:27017/green_valley_eggs",
+    FRONTEND_URL: "https://eggs-client.vercel.app",
+    JWT_ACCESS_SECRET: "a".repeat(32),
+    JWT_REFRESH_SECRET: "b".repeat(32),
+  });
+
+  assert.equal(result.FRONTEND_URL, "https://eggs-client.vercel.app");
+  assert.deepEqual(getAllowedOrigins("https://eggs-client.vercel.app/"), [
+    "https://eggs-client.vercel.app",
+  ]);
+  assert.throws(
+    () =>
+      validateEnv({
+        NODE_ENV: "development",
+        MONGODB_URI: "mongodb://localhost:27017/green_valley_eggs",
+        FRONTEND_URL: "",
+        JWT_ACCESS_SECRET: "a".repeat(32),
+        JWT_REFRESH_SECRET: "b".repeat(32),
+      }),
+    /FRONTEND_URL must contain valid URL\(s\)/
+  );
+});
+
+test("resolveSameSitePolicy and isCookieSecure enable cross-site HTTPS cookies when FRONTEND_URL is HTTPS", () => {
+  const deployedEnv = {
+    NODE_ENV: "development",
+    FRONTEND_URL: "https://eggs-client.vercel.app",
+  };
+  assert.equal(resolveSameSitePolicy(deployedEnv), "none");
+  assert.equal(isCookieSecure(deployedEnv), true);
+
+  const testEnv = {
+    NODE_ENV: "test",
+    FRONTEND_URL: "http://localhost:5173",
+  };
+  assert.equal(resolveSameSitePolicy(testEnv), "lax");
+  assert.equal(isCookieSecure(testEnv), false);
 });
 
 test("GET /api/health returns standardized success payload and X-Request-Id header", async () => {

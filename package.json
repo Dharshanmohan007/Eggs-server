@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "nodemon src/server.js",
+    "dev": "nodemon --watch src --watch .env -e js,mjs,cjs,json,env src/server.js",
     "seed": "node src/seeders/seed.js",
     "migrate:phase10": "node src/migrations/phase10ShopOwnershipIndexes.js",
     "test": "node --test"

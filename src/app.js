@@ -13,6 +13,7 @@ export const createApp = () => {
   const allowedOrigins = getAllowedOrigins(env.FRONTEND_URL);
 
   app.disable("x-powered-by");
+  app.set("trust proxy", 1);
   app.use(helmet());
 
   app.use(

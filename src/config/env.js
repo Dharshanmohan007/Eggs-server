@@ -14,22 +14,23 @@ const envSchema = z
       .string()
       .trim()
       .default("http://localhost:5173")
-      .refine(
-        (val) =>
-          val
-            .split(",")
-            .map((item) => item.trim())
-            .filter(Boolean)
-            .every((item) => {
-              try {
-                new URL(item);
-                return true;
-              } catch {
-                return false;
-              }
-            }),
-        "FRONTEND_URL must contain valid URL(s)"
-      ),
+      .refine((val) => {
+        const items = val
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        return (
+          items.length > 0 &&
+          items.every((item) => {
+            try {
+              new URL(item);
+              return true;
+            } catch {
+              return false;
+            }
+          })
+        );
+      }, "FRONTEND_URL must contain valid URL(s)"),
     LOG_LEVEL: z
       .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
       .optional(),
@@ -39,7 +40,7 @@ const envSchema = z
     JWT_REFRESH_EXPIRES_IN: z.string().trim().default("7d"),
     JWT_REFRESH_REMEMBER_EXPIRES_IN: z.string().trim().default("30d"),
     COOKIE_SECURE: z.enum(["true", "false"]).optional(),
-    COOKIE_SAME_SITE: z.enum(["lax", "strict", "none"]).default("lax"),
+    COOKIE_SAME_SITE: z.enum(["lax", "strict", "none"]).optional(),
     SEED_SUPER_ADMIN_NAME: z.string().trim().optional(),
     SEED_SUPER_ADMIN_EMAIL: z.string().trim().optional(),
     SEED_SUPER_ADMIN_PHONE: z.string().trim().optional(),
@@ -113,7 +114,15 @@ const envSchema = z
 export const getAllowedOrigins = (frontendUrl = env.FRONTEND_URL) =>
   String(frontendUrl || "")
     .split(",")
-    .map((origin) => origin.trim().replace(/\/+$/, ""))
+    .map((origin) => {
+      const trimmed = origin.trim().replace(/\/+$/, "");
+      if (!trimmed) return "";
+      try {
+        return new URL(trimmed).origin;
+      } catch {
+        return trimmed;
+      }
+    })
     .filter(Boolean);
 
 export const getPrimaryFrontendUrl = (frontendUrl = env.FRONTEND_URL) =>
