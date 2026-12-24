@@ -21,23 +21,6 @@ const shutdown = async (signal) => {
   process.exit(0);
 };
 
-process.on("SIGINT", () => {
-  shutdown("SIGINT");
-});
-
-process.on("SIGTERM", () => {
-  shutdown("SIGTERM");
-});
-
-process.on("unhandledRejection", (reason) => {
-  logger.error({ err: reason }, "Unhandled promise rejection");
-});
-
-process.on("uncaughtException", (error) => {
-  logger.fatal({ err: error }, "Uncaught exception");
-  process.exit(1);
-});
-
 const startServer = async () => {
   await connectDatabase();
   startAssignmentExpiryWorker();
@@ -50,4 +33,28 @@ const startServer = async () => {
   });
 };
 
-startServer();
+if (!process.env.VERCEL) {
+  process.on("SIGINT", () => {
+    shutdown("SIGINT");
+  });
+
+  process.on("SIGTERM", () => {
+    shutdown("SIGTERM");
+  });
+
+  process.on("unhandledRejection", (reason) => {
+    logger.error({ err: reason }, "Unhandled promise rejection");
+  });
+
+  process.on("uncaughtException", (error) => {
+    logger.fatal({ err: error }, "Uncaught exception");
+    process.exit(1);
+  });
+
+  startServer().catch((error) => {
+    logger.fatal({ err: error }, "Failed to start server");
+    process.exit(1);
+  });
+}
+
+export default app;

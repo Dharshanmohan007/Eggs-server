@@ -12,7 +12,7 @@ const resolveLevel = () => {
 };
 
 const transport =
-  env.NODE_ENV === "development"
+  env.NODE_ENV === "development" && !process.env.VERCEL
     ? {
         target: "pino-pretty",
         options: {

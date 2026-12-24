@@ -96,6 +96,68 @@ test("resolveSameSitePolicy and isCookieSecure enable cross-site HTTPS cookies w
   assert.equal(isCookieSecure(testEnv), false);
 });
 
+test("createApp serverless ensureDatabase hook invokes cleanly and formats unavailable errors", async () => {
+  const { EventEmitter } = await import("node:events");
+  let hookCalls = 0;
+  const appWithFailingDb = createApp({
+    ensureDatabase: async () => {
+      hookCalls += 1;
+      throw AppError.serviceUnavailable(
+        "Unable to connect to the database",
+        "DATABASE_UNAVAILABLE"
+      );
+    },
+  });
+
+  const req = new EventEmitter();
+  req.method = "GET";
+  req.url = "/api/auth/me";
+  req.originalUrl = "/api/auth/me";
+  req.path = "/api/auth/me";
+  req.headers = { host: "eggs-server.vercel.app" };
+  req.socket = {};
+
+  let statusCode = 200;
+  const headers = {};
+  let body = "";
+
+  const res = new EventEmitter();
+  res.statusCode = 200;
+  res.setHeader = (k, v) => {
+    headers[k.toLowerCase()] = v;
+  };
+  res.getHeader = (k) => headers[k.toLowerCase()];
+  res.removeHeader = (k) => {
+    delete headers[k.toLowerCase()];
+  };
+  res.status = (code) => {
+    statusCode = code;
+    res.statusCode = code;
+    return res;
+  };
+  res.json = (payload) => {
+    body = JSON.stringify(payload);
+    res.emit("finish");
+    return res;
+  };
+  res.end = (chunk = "") => {
+    if (chunk) body += chunk;
+    res.emit("finish");
+    return res;
+  };
+
+  await new Promise((resolve) => {
+    res.on("finish", resolve);
+    appWithFailingDb(req, res);
+  });
+
+  assert.equal(hookCalls, 1);
+  assert.equal(statusCode, 503);
+  const parsed = JSON.parse(body);
+  assert.equal(parsed.success, false);
+  assert.equal(parsed.error.code, "DATABASE_UNAVAILABLE");
+});
+
 test("GET /api/health returns standardized success payload and X-Request-Id header", async () => {
   const app = createApp();
   const { server, baseUrl } = await startTestServer(app);
