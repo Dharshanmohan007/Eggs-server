@@ -5,12 +5,37 @@ import {
   DELIVERY_AVAILABILITY,
   ROLES,
 } from "../constants/auth.js";
+import {
+  emailSchema,
+  fullNameSchema,
+  passwordSchema,
+  phoneSchema,
+} from "./authValidators.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 
 export const userIdParamSchema = z.object({
   id: z.string().regex(objectIdRegex, "Invalid user identifier"),
 });
+
+export const createUserByAdminSchema = z
+  .object({
+    role: z
+      .enum([ROLES.DELIVERY_PERSONNEL, ROLES.ADMIN])
+      .default(ROLES.DELIVERY_PERSONNEL),
+    fullName: fullNameSchema,
+    email: emailSchema,
+    phone: phoneSchema,
+    password: passwordSchema,
+    address: z
+      .string()
+      .trim()
+      .max(300, "Address cannot exceed 300 characters")
+      .optional()
+      .or(z.literal("")),
+    mustChangePassword: z.boolean().optional().default(true),
+  })
+  .strict();
 
 export const listUsersQuerySchema = z.object({
   role: z.enum(Object.values(ROLES)).optional(),

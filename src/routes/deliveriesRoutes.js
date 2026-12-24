@@ -35,6 +35,15 @@ import {
   submitReconciliationController,
 } from "../controllers/reconciliationController.js";
 import {
+  closeDeliveryController,
+  confirmWarehouseInspectionController,
+  getDeliveryReturnOverviewController,
+  getWarehouseReturnsController,
+  resubmitWarehouseReturnController,
+  returnWarehouseForCorrectionController,
+  submitWarehouseReturnController,
+} from "../controllers/returnClosureController.js";
+import {
   authenticate,
   authorizeRoles,
   requirePasswordUpdated,
@@ -70,6 +79,13 @@ import {
   reconciliationReasonSchema,
   submitReconciliationSchema,
 } from "../validators/reconciliationValidators.js";
+import {
+  closeDeliverySchema,
+  inspectWarehouseReturnSchema,
+  listWarehouseReturnsQuerySchema,
+  returnForCorrectionSchema,
+  submitReturnSchema,
+} from "../validators/returnClosureValidators.js";
 
 const router = Router();
 
@@ -94,6 +110,13 @@ router.get(
   authorizeRoles(...ADMIN_ROLES),
   validateQuery(listReconciliationsQuerySchema),
   getReconciliationsController
+);
+
+router.get(
+  "/returns",
+  authorizeRoles(...ADMIN_ROLES),
+  validateQuery(listWarehouseReturnsQuerySchema),
+  getWarehouseReturnsController
 );
 
 router.get(
@@ -283,6 +306,53 @@ router.post(
   optionalPaymentEvidenceUpload,
   validateBody(submitPaymentSchema),
   submitDeliveryPaymentController
+);
+
+router.get(
+  "/:id/return",
+  authorizeRoles(...ADMIN_ROLES, ROLES.DELIVERY_PERSONNEL),
+  validateParams(deliveryIdParamSchema),
+  getDeliveryReturnOverviewController
+);
+
+router.post(
+  "/:id/return",
+  authorizeRoles(ROLES.DELIVERY_PERSONNEL),
+  validateParams(deliveryIdParamSchema),
+  validateBody(submitReturnSchema),
+  submitWarehouseReturnController
+);
+
+router.post(
+  "/:id/return/resubmit",
+  authorizeRoles(ROLES.DELIVERY_PERSONNEL),
+  validateParams(deliveryIdParamSchema),
+  validateBody(submitReturnSchema),
+  resubmitWarehouseReturnController
+);
+
+router.post(
+  "/:id/return/inspect",
+  authorizeRoles(...ADMIN_ROLES),
+  validateParams(deliveryIdParamSchema),
+  validateBody(inspectWarehouseReturnSchema),
+  confirmWarehouseInspectionController
+);
+
+router.post(
+  "/:id/return/return-for-correction",
+  authorizeRoles(...ADMIN_ROLES),
+  validateParams(deliveryIdParamSchema),
+  validateBody(returnForCorrectionSchema),
+  returnWarehouseForCorrectionController
+);
+
+router.post(
+  "/:id/close",
+  authorizeRoles(...ADMIN_ROLES),
+  validateParams(deliveryIdParamSchema),
+  validateBody(closeDeliverySchema),
+  closeDeliveryController
 );
 
 export default router;

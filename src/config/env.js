@@ -116,6 +116,9 @@ export const getAllowedOrigins = (frontendUrl = env.FRONTEND_URL) =>
     .map((origin) => origin.trim().replace(/\/+$/, ""))
     .filter(Boolean);
 
+export const getPrimaryFrontendUrl = (frontendUrl = env.FRONTEND_URL) =>
+  getAllowedOrigins(frontendUrl)[0] || "http://localhost:5173";
+
 /**
  * Validates raw environment variables against the application schema.
  * Throws an explicit Error listing invalid fields when validation fails.

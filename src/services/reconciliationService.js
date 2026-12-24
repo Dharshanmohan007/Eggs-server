@@ -12,6 +12,7 @@ import {
   RECONCILIATION_REVIEW_DECISIONS,
   RECONCILIATION_STATUSES,
   RESERVATION_STATUSES,
+  RETURN_STATUSES,
 } from "../constants/delivery.js";
 import Delivery from "../models/Delivery.js";
 import DeliveryReconciliation from "../models/DeliveryReconciliation.js";
@@ -1005,6 +1006,13 @@ const applyAdminReconciliationReview = async ({
       }
     }
 
+    const initialReturnStatus =
+      targetStatus === RECONCILIATION_STATUSES.APPROVED
+        ? (rec.totals?.undeliveredEggs ?? 0) === 0
+          ? RETURN_STATUSES.NOT_REQUIRED
+          : RETURN_STATUSES.PENDING_RETURN
+        : null;
+
     const deliveryUpdate = {
       reconciliationStatus: targetStatus,
       lastUpdatedBy: actingUser._id,
@@ -1013,6 +1021,7 @@ const applyAdminReconciliationReview = async ({
             deliveryStatus: DELIVERY_STATUSES.RECONCILED,
             reconciledAt: now,
             reconciledBy: actingUser._id,
+            returnStatus: initialReturnStatus,
             ...approvedFinancialFields,
           }
         : {}),

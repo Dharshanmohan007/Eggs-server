@@ -244,34 +244,27 @@ test("DELIVERY_PERSONNEL cannot access admin personnel management endpoints", as
   assert.equal(detailBlocked.response.status, 403);
 });
 
-test("ADMIN can manage delivery personnel but cannot modify SUPER_ADMIN/ADMIN or issue admin invitations", async () => {
-  // Regular ADMIN cannot issue admin invitations
-  const inviteBlocked = await requestJson("/api/auth/invitations/admin", {
-    method: "POST",
-    jar: staffAdminJar,
-    body: { email: "new.admin@example.com" },
-  });
-  assert.equal(inviteBlocked.response.status, 403);
-
-  // Regular ADMIN cannot suspend SUPER_ADMIN
+test("ADMIN has full operational access to manage admins and delivery personnel without modifying primary SUPER_ADMIN", async () => {
+  // Staff ADMIN cannot suspend primary SUPER_ADMIN
   const suspendSuperBlocked = await requestJson(
     `/api/admin/users/${superAdminId}/suspend`,
     {
       method: "PATCH",
       jar: staffAdminJar,
-      body: { reason: "Unauthorized escalation attempt" },
+      body: { reason: "Primary account protection check" },
     }
   );
   assert.equal(suspendSuperBlocked.response.status, 403);
 
-  // Regular ADMIN cannot approve another ADMIN
-  const approveAdminBlocked = await requestJson(
+  // Full-access ADMIN can approve another ADMIN account
+  const approveAdminAllowed = await requestJson(
     `/api/admin/users/${otherAdminId}/approve`,
     { method: "PATCH", jar: staffAdminJar }
   );
-  assert.equal(approveAdminBlocked.response.status, 403);
+  assert.equal(approveAdminAllowed.response.status, 200);
+  assert.equal(approveAdminAllowed.data.data.user.accountStatus, "ACTIVE");
 
-  // Regular ADMIN can suspend and reactivate DELIVERY_PERSONNEL
+  // Full-access ADMIN can suspend and reactivate DELIVERY_PERSONNEL
   const suspendDriver = await requestJson(
     `/api/admin/users/${targetDriverId}/suspend`,
     {

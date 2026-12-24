@@ -7,7 +7,7 @@ import {
   ROLES,
 } from "../constants/auth.js";
 
-const BCRYPT_SALT_ROUNDS = 12;
+export const BCRYPT_SALT_ROUNDS = 12;
 
 export const normalizePhone = (phone = "") =>
   String(phone).trim().replace(/[\s()-]/g, "");
@@ -121,6 +121,29 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    linkedShop: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Shop",
+      default: null,
+    },
+    activationPending: {
+      type: Boolean,
+      default: false,
+    },
+    activatedAt: {
+      type: Date,
+      default: null,
+    },
+    activationTokenHash: {
+      type: String,
+      select: false,
+      default: null,
+    },
+    activationTokenExpiresAt: {
+      type: Date,
+      select: false,
+      default: null,
+    },
     lastLoginAt: {
       type: Date,
       default: null,
@@ -151,6 +174,8 @@ const userSchema = new mongoose.Schema(
         delete ret.password;
         delete ret.passwordResetTokenHash;
         delete ret.passwordResetExpiresAt;
+        delete ret.activationTokenHash;
+        delete ret.activationTokenExpiresAt;
         delete ret.__v;
         return ret;
       },
@@ -161,6 +186,23 @@ const userSchema = new mongoose.Schema(
 userSchema.index({ email: 1 }, { unique: true });
 userSchema.index({ phone: 1 }, { unique: true });
 userSchema.index({ role: 1, accountStatus: 1, approvalStatus: 1 });
+userSchema.index(
+  { linkedShop: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { linkedShop: { $type: "objectId" } },
+  }
+);
+
+userSchema.pre("validate", function () {
+  if (
+    this.role !== ROLES.SHOPKEEPER &&
+    this.linkedShop !== null &&
+    this.linkedShop !== undefined
+  ) {
+    throw new Error("Only SHOPKEEPER accounts can be linked to a shop");
+  }
+});
 
 userSchema.pre("save", async function () {
   if (!this.isModified("password")) {

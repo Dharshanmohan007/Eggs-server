@@ -2,6 +2,7 @@ import { Router } from "express";
 import { ADMIN_ROLES } from "../constants/auth.js";
 import {
   approveUser,
+  createUser,
   getUserById,
   getUsers,
   reactivateUser,
@@ -21,6 +22,7 @@ import {
   validateQuery,
 } from "../middleware/validate.js";
 import {
+  createUserByAdminSchema,
   listUsersQuerySchema,
   reactivateBodySchema,
   reasonBodySchema,
@@ -35,6 +37,7 @@ router.use(authenticate, requirePasswordUpdated, authorizeRoles(...ADMIN_ROLES))
 router.get("/dashboard", getDashboard);
 router.get("/audit-logs", validateQuery(listAuditLogsQuerySchema), getAuditLogs);
 router.get("/users", validateQuery(listUsersQuerySchema), getUsers);
+router.post("/users", validateBody(createUserByAdminSchema), createUser);
 router.get("/users/:id", validateParams(userIdParamSchema), getUserById);
 router.patch(
   "/users/:id/approve",

@@ -15,6 +15,7 @@ import {
   canTransitionDeliveryStatus,
   DELIVERY_STATUSES,
   RESERVATION_STATUSES,
+  RETURN_STATUSES,
 } from "../constants/delivery.js";
 import { generateDeliveryReference } from "../models/Counter.js";
 import Delivery from "../models/Delivery.js";
@@ -138,6 +139,37 @@ export const serializeDelivery = (doc, { now = new Date() } = {}) => {
     reconciliationSubmittedAt: plain.reconciliationSubmittedAt || null,
     reconciledAt: plain.reconciledAt || null,
     reconciledBy: serializeUserRef(plain.reconciledBy),
+    returnStatus: plain.returnStatus || RETURN_STATUSES.NOT_APPLICABLE,
+    warehouseReturn: plain.warehouseReturn?.toString?.() || null,
+    returnSubmittedAt: plain.returnSubmittedAt || null,
+    returnConfirmedAt: plain.returnConfirmedAt || null,
+    returnConfirmedBy: serializeUserRef(plain.returnConfirmedBy),
+    reconciledDamageWriteOffRecordedAt:
+      plain.reconciledDamageWriteOffRecordedAt || null,
+    completedAt: plain.completedAt || null,
+    closedAt: plain.closedAt || null,
+    closedBy: serializeUserRef(plain.closedBy),
+    closureNotes: plain.closureNotes ?? "",
+    creditClosure: plain.creditClosure?.authorized
+      ? {
+          authorized: true,
+          reason: plain.creditClosure.reason ?? "",
+          authorizedBy: serializeUserRef(plain.creditClosure.authorizedBy),
+          authorizedAt: plain.creditClosure.authorizedAt || null,
+          outstandingBalanceAtClosurePaise:
+            plain.creditClosure.outstandingBalanceAtClosurePaise ?? null,
+        }
+      : null,
+    legacyUnpricedClosure: plain.legacyUnpricedClosure?.authorized
+      ? {
+          authorized: true,
+          reason: plain.legacyUnpricedClosure.reason ?? "",
+          authorizedBy: serializeUserRef(
+            plain.legacyUnpricedClosure.authorizedBy
+          ),
+          authorizedAt: plain.legacyUnpricedClosure.authorizedAt || null,
+        }
+      : null,
     paymentStatus: plain.paymentStatus || "UNPAID",
     totalAmountDuePaise: plain.totalAmountDuePaise ?? null,
     verifiedPaidPaise: plain.verifiedPaidPaise ?? 0,
@@ -178,6 +210,10 @@ const populateDeliveryQuery = (query) =>
     .populate("lastUpdatedBy", "fullName email role")
     .populate("dispatchedBy", "fullName email role")
     .populate("reconciledBy", "fullName email role")
+    .populate("returnConfirmedBy", "fullName email role")
+    .populate("closedBy", "fullName email role")
+    .populate("creditClosure.authorizedBy", "fullName email role")
+    .populate("legacyUnpricedClosure.authorizedBy", "fullName email role")
     .populate("items.priceOverriddenBy", "fullName email role")
     .populate("cancelledBy", "fullName email role")
     .populate("assignmentHistory.deliveryPersonnel", "fullName email phone")
@@ -336,6 +372,7 @@ export const listDeliveries = async ({
   deliveryStatus,
   assignmentStatus,
   reservationStatus,
+  returnStatus,
   shopId,
   deliveryPersonnelId,
   expiredOnly,
@@ -347,6 +384,7 @@ export const listDeliveries = async ({
   if (deliveryStatus) filter.deliveryStatus = deliveryStatus;
   if (assignmentStatus) filter.assignmentStatus = assignmentStatus;
   if (reservationStatus) filter.reservationStatus = reservationStatus;
+  if (returnStatus) filter.returnStatus = returnStatus;
   if (shopId) filter.shop = shopId;
   if (deliveryPersonnelId) filter.assignedDeliveryPersonnel = deliveryPersonnelId;
 

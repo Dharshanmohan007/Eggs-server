@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { SHOP_STATUSES } from "../models/Shop.js";
 import { normalizePhone } from "../models/User.js";
+import { emailSchema, fullNameSchema, phoneSchema } from "./authValidators.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 
@@ -135,3 +136,27 @@ export const listShopsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+
+export const provisionShopkeeperSchema = z
+  .object({
+    fullName: fullNameSchema,
+    email: emailSchema,
+    phone: phoneSchema,
+    address: z
+      .string()
+      .trim()
+      .max(300, "Address cannot exceed 300 characters")
+      .optional()
+      .or(z.literal("")),
+  })
+  .strict();
+
+export const unlinkShopkeeperSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(3, "Reason must be at least 3 characters")
+      .max(500, "Reason cannot exceed 500 characters"),
+  })
+  .strict();

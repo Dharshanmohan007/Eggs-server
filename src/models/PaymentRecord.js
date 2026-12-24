@@ -252,6 +252,8 @@ const paymentRecordSchema = new mongoose.Schema(
 
 paymentRecordSchema.index({ delivery: 1, createdAt: -1 });
 paymentRecordSchema.index({ verificationStatus: 1, submittedAt: -1 });
+paymentRecordSchema.index({ verificationStatus: 1, verifiedAt: -1 });
+paymentRecordSchema.index({ paymentMethod: 1, verificationStatus: 1, verifiedAt: -1 });
 paymentRecordSchema.index({ assignedDeliveryPersonnel: 1, submittedAt: -1 });
 paymentRecordSchema.index({ submittedBy: 1, submittedAt: -1 });
 paymentRecordSchema.index({ shop: 1, createdAt: -1 });

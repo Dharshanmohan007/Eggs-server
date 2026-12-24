@@ -65,6 +65,8 @@ export const serializeMovement = (movement) => ({
   conversionFactorUsed: movement.conversionFactorUsed,
   packagingSnapshot: movement.packagingSnapshot,
   baseQuantityDelta: movement.baseQuantityDelta,
+  affectedBaseEggs:
+    movement.affectedBaseEggs ?? Math.abs(movement.baseQuantityDelta),
   previousBaseQuantity: movement.previousBaseQuantity,
   newBaseQuantity: movement.newBaseQuantity,
   reasonCategory: movement.reasonCategory,
@@ -1161,4 +1163,321 @@ export const dispatchReservedStockForDelivery = async ({
   }
 
   return dispatchedItems;
+};
+
+const recordNonBalanceWriteOffMovement = async ({
+  inventoryDoc,
+  packagingSnapshot,
+  itemSnapshot,
+  movementType,
+  quantity,
+  reasonCategory,
+  reason,
+  deliveryId,
+  deliveryReference,
+  operationKey,
+  actingUserId,
+  session,
+}) => {
+  const existingMovement = await InventoryMovement.findOne({ operationKey })
+    .session(session)
+    .select("_id")
+    .lean();
+
+  if (existingMovement) {
+    throw AppError.conflict(
+      `Duplicate write-off ledger movement prevented for "${itemSnapshot.itemName}"`,
+      "DUPLICATE_INVENTORY_MOVEMENT"
+    );
+  }
+
+  const [movement] = await InventoryMovement.create(
+    [
+      {
+        inventoryItem: inventoryDoc._id,
+        movementType,
+        adjustmentDirection: ADJUSTMENT_DIRECTIONS.NONE,
+        enteredQuantity: quantity,
+        enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+        conversionFactorUsed: 1,
+        packagingSnapshot,
+        baseQuantityDelta: 0,
+        affectedBaseEggs: quantity,
+        previousBaseQuantity: inventoryDoc.totalBaseEggs,
+        newBaseQuantity: inventoryDoc.totalBaseEggs,
+        reasonCategory,
+        reason,
+        referenceType: "DELIVERY",
+        referenceId: deliveryId,
+        deliveryReference,
+        itemSnapshot,
+        operationKey,
+        performedBy: actingUserId,
+      },
+    ],
+    { session }
+  );
+
+  return movement;
+};
+
+export const processWarehouseReturnInventory = async ({
+  inspectionLines,
+  deliveryItemsById,
+  deliveryId,
+  deliveryReference,
+  actingUserId,
+  session,
+}) => {
+  const createdMovements = [];
+
+  for (const line of inspectionLines) {
+    const dItem = deliveryItemsById.get(line.inventoryItem.toString());
+    if (!dItem) {
+      throw AppError.badRequest(
+        `Missing delivery snapshot for item "${line.itemNameSnapshot}"`,
+        "MISSING_DELIVERY_ITEM_SNAPSHOT"
+      );
+    }
+
+    let inventoryDoc = await InventoryItem.findById(
+      line.inventoryItem
+    ).session(session);
+    if (!inventoryDoc) {
+      throw AppError.notFound(
+        `Inventory item for snapshot "${line.itemNameSnapshot}" was not found`,
+        "INVENTORY_ITEM_NOT_FOUND"
+      );
+    }
+
+    const packagingSnapshot = {
+      eggsPerTray: dItem.packagingSnapshot.eggsPerTray,
+      traysPerBox: dItem.packagingSnapshot.traysPerBox,
+      traysPerRack: dItem.packagingSnapshot.traysPerRack,
+    };
+    const itemSnapshot = {
+      itemName: line.itemNameSnapshot,
+      eggType: line.eggTypeSnapshot,
+      grade: line.gradeSnapshot ?? "",
+    };
+
+    // 1. Restore warehouse-confirmed sound returned eggs (+totalBaseEggs, +availableBaseEggs)
+    if (line.acceptedSoundEggs > 0) {
+      if (
+        line.acceptedSoundEggs > line.approvedUndeliveredEggs ||
+        line.acceptedSoundEggs > line.warehouseReceivedEggs
+      ) {
+        throw AppError.badRequest(
+          `Sound return restoration (${line.acceptedSoundEggs}) cannot exceed physically confirmed or authorized undelivered quantity (${line.approvedUndeliveredEggs}) for "${line.itemNameSnapshot}"`,
+          "RESTORATION_EXCEEDS_AUTHORIZED"
+        );
+      }
+
+      const returnOpKey = `${deliveryId.toString()}:return-confirm:${INVENTORY_MOVEMENT_TYPES.RETURN_IN}:${inventoryDoc._id.toString()}`;
+      const existingReturn = await InventoryMovement.findOne({
+        operationKey: returnOpKey,
+      })
+        .session(session)
+        .select("_id")
+        .lean();
+
+      if (existingReturn) {
+        throw AppError.conflict(
+          `Duplicate sound return restoration prevented for "${line.itemNameSnapshot}"`,
+          "DUPLICATE_INVENTORY_MOVEMENT"
+        );
+      }
+
+      const previousTotal = inventoryDoc.totalBaseEggs;
+      const updatedItem = await InventoryItem.findOneAndUpdate(
+        {
+          _id: inventoryDoc._id,
+          __v: inventoryDoc.__v,
+        },
+        {
+          $inc: {
+            totalBaseEggs: line.acceptedSoundEggs,
+            availableBaseEggs: line.acceptedSoundEggs,
+            __v: 1,
+          },
+          $set: {
+            lastUpdatedBy: actingUserId,
+            lastMovementAt: new Date(),
+          },
+        },
+        { session, returnDocument: "after" }
+      );
+
+      if (!updatedItem) {
+        throw AppError.conflict(
+          `Stock for "${inventoryDoc.itemName}" changed concurrently during warehouse return confirmation. Please retry.`,
+          "CONCURRENT_STOCK_MODIFICATION"
+        );
+      }
+
+      if (
+        updatedItem.availableBaseEggs + updatedItem.reservedBaseEggs !==
+        updatedItem.totalBaseEggs
+      ) {
+        throw AppError.conflict(
+          `Inventory invariant violated after warehouse return for "${inventoryDoc.itemName}"`,
+          "INVENTORY_INVARIANT_VIOLATION"
+        );
+      }
+
+      const [returnMovement] = await InventoryMovement.create(
+        [
+          {
+            inventoryItem: updatedItem._id,
+            movementType: INVENTORY_MOVEMENT_TYPES.RETURN_IN,
+            adjustmentDirection: ADJUSTMENT_DIRECTIONS.INCREASE,
+            enteredQuantity: line.acceptedSoundEggs,
+            enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+            conversionFactorUsed: 1,
+            packagingSnapshot,
+            baseQuantityDelta: line.acceptedSoundEggs,
+            affectedBaseEggs: line.acceptedSoundEggs,
+            previousBaseQuantity: previousTotal,
+            newBaseQuantity: updatedItem.totalBaseEggs,
+            reasonCategory:
+              line.warehouseSurplusEggs > 0
+                ? REASON_CATEGORIES.COUNT_CORRECTION
+                : REASON_CATEGORIES.OTHER,
+            reason:
+              line.warehouseSurplusEggs > 0
+                ? `Warehouse inspection confirmed ${line.acceptedSoundEggs} sound returned eggs for delivery ${deliveryReference} [Authorized Surplus +${line.warehouseSurplusEggs} over driver count ${line.driverReturnedEggs} — ${line.surplusClassification}: ${line.surplusReason}]`
+                : `Warehouse inspection confirmed ${line.acceptedSoundEggs} sound returned eggs for delivery ${deliveryReference}`,
+            referenceType: "DELIVERY",
+            referenceId: deliveryId,
+            deliveryReference,
+            itemSnapshot,
+            operationKey: returnOpKey,
+            performedBy: actingUserId,
+          },
+        ],
+        { session }
+      );
+
+      createdMovements.push(returnMovement);
+      inventoryDoc = updatedItem;
+    }
+
+    // 2. Append-only write-off for damaged eggs rejected at warehouse dock (zero balance change)
+    if (line.rejectedDamagedEggs > 0) {
+      const dmgOpKey = `${deliveryId.toString()}:return-confirm:${INVENTORY_MOVEMENT_TYPES.RETURN_DAMAGE_WRITE_OFF}:WAREHOUSE:${inventoryDoc._id.toString()}`;
+      const dmgMovement = await recordNonBalanceWriteOffMovement({
+        inventoryDoc,
+        packagingSnapshot,
+        itemSnapshot,
+        movementType: INVENTORY_MOVEMENT_TYPES.RETURN_DAMAGE_WRITE_OFF,
+        quantity: line.rejectedDamagedEggs,
+        reasonCategory: REASON_CATEGORIES.BREAKAGE_DAMAGE,
+        reason: `Warehouse return inspection damage write-off (${deliveryReference}): ${line.damageInspectionReason}`,
+        deliveryId,
+        deliveryReference,
+        operationKey: dmgOpKey,
+        actingUserId,
+        session,
+      });
+      createdMovements.push(dmgMovement);
+    }
+
+    // 3. Append-only write-off for final missing/shortage eggs (zero balance change, zero double-count)
+    if (line.finalMissingEggs > 0) {
+      const shortageOpKey = `${deliveryId.toString()}:return-confirm:${INVENTORY_MOVEMENT_TYPES.RETURN_SHORTAGE_WRITE_OFF}:${inventoryDoc._id.toString()}`;
+      const shortageReason =
+        line.warehouseSurplusEggs > 0
+          ? `Warehouse return net shortage write-off (${deliveryReference}): ${line.discrepancyReason} [Net ${line.finalMissingEggs} missing after +${line.warehouseSurplusEggs} authorized dock surplus recovery]`
+          : `Warehouse return shortage write-off (${deliveryReference}): ${line.discrepancyReason}`;
+      const shortageMovement = await recordNonBalanceWriteOffMovement({
+        inventoryDoc,
+        packagingSnapshot,
+        itemSnapshot,
+        movementType: INVENTORY_MOVEMENT_TYPES.RETURN_SHORTAGE_WRITE_OFF,
+        quantity: line.finalMissingEggs,
+        reasonCategory: REASON_CATEGORIES.COUNT_CORRECTION,
+        reason: shortageReason,
+        deliveryId,
+        deliveryReference,
+        operationKey: shortageOpKey,
+        actingUserId,
+        session,
+      });
+      createdMovements.push(shortageMovement);
+    }
+  }
+
+  return createdMovements;
+};
+
+export const recordReconciledDamageWriteOffs = async ({
+  reconciliationItems,
+  deliveryItemsById,
+  deliveryId,
+  deliveryReference,
+  actingUserId,
+  session,
+}) => {
+  const createdMovements = [];
+
+  for (const recItem of reconciliationItems) {
+    if (!recItem.damagedEggs || recItem.damagedEggs <= 0) {
+      continue;
+    }
+
+    const dItem = deliveryItemsById.get(recItem.inventoryItem.toString());
+    if (!dItem) {
+      throw AppError.badRequest(
+        `Missing delivery snapshot for reconciled item "${recItem.itemNameSnapshot}"`,
+        "MISSING_DELIVERY_ITEM_SNAPSHOT"
+      );
+    }
+
+    const inventoryDoc = await InventoryItem.findById(
+      recItem.inventoryItem
+    ).session(session);
+    if (!inventoryDoc) {
+      throw AppError.notFound(
+        `Inventory item for snapshot "${recItem.itemNameSnapshot}" was not found`,
+        "INVENTORY_ITEM_NOT_FOUND"
+      );
+    }
+
+    const opKey = `${deliveryId.toString()}:closure:${INVENTORY_MOVEMENT_TYPES.RETURN_DAMAGE_WRITE_OFF}:RECONCILED:${inventoryDoc._id.toString()}`;
+    const existing = await InventoryMovement.findOne({ operationKey: opKey })
+      .session(session)
+      .select("_id")
+      .lean();
+    if (existing) {
+      continue;
+    }
+
+    const movement = await recordNonBalanceWriteOffMovement({
+      inventoryDoc,
+      packagingSnapshot: {
+        eggsPerTray: dItem.packagingSnapshot.eggsPerTray,
+        traysPerBox: dItem.packagingSnapshot.traysPerBox,
+        traysPerRack: dItem.packagingSnapshot.traysPerRack,
+      },
+      itemSnapshot: {
+        itemName: recItem.itemNameSnapshot,
+        eggType: recItem.eggTypeSnapshot,
+        grade: recItem.gradeSnapshot ?? "",
+      },
+      movementType: INVENTORY_MOVEMENT_TYPES.RETURN_DAMAGE_WRITE_OFF,
+      quantity: recItem.damagedEggs,
+      reasonCategory: REASON_CATEGORIES.BREAKAGE_DAMAGE,
+      reason: `Delivery reconciliation damaged eggs write-off (${deliveryReference}): ${
+        recItem.damagedReason || "Damaged during transport/unloading"
+      }`,
+      deliveryId,
+      deliveryReference,
+      operationKey: opKey,
+      actingUserId,
+      session,
+    });
+    createdMovements.push(movement);
+  }
+
+  return createdMovements;
 };

@@ -48,6 +48,7 @@ const Notification = (await import("../src/models/Notification.js")).default;
 const {
   setEvidenceStorageAdapter,
   resetEvidenceStorageAdapter,
+  setOrphanCleanupFailureObserver,
 } = await import("../src/services/evidenceStorageService.js");
 const {
   approvePaymentRecord,
@@ -1068,4 +1069,361 @@ test("UPI/CASH payments, file validation, overpayment & headroom, concurrent ver
     },
   });
   assert.ok(payNotifs >= 4);
+});
+
+test("Audit checks: reassignment preserves prices, 5-tier paymentStatus precedence, verify-vs-reject race, and orphan cleanup failure logging", async () => {
+  const driverPass = "PayDriver!2026#";
+  const [driverC, driverD] = await User.create([
+    {
+      fullName: "Audit Driver C",
+      email: "audit.driver.c@example.com",
+      phone: "+919400000093",
+      password: driverPass,
+      role: ROLES.DELIVERY_PERSONNEL,
+      accountStatus: ACCOUNT_STATUSES.ACTIVE,
+      approvalStatus: APPROVAL_STATUSES.APPROVED,
+      availabilityStatus: DELIVERY_AVAILABILITY.AVAILABLE,
+      mustChangePassword: false,
+    },
+    {
+      fullName: "Audit Driver D",
+      email: "audit.driver.d@example.com",
+      phone: "+919400000094",
+      password: driverPass,
+      role: ROLES.DELIVERY_PERSONNEL,
+      accountStatus: ACCOUNT_STATUSES.ACTIVE,
+      approvalStatus: APPROVAL_STATUSES.APPROVED,
+      availabilityStatus: DELIVERY_AVAILABILITY.AVAILABLE,
+      mustChangePassword: false,
+    },
+  ]);
+  const driverCJar = await loginUser("audit.driver.c@example.com", driverPass);
+  const driverDJar = await loginUser("audit.driver.d@example.com", driverPass);
+
+  // 1) Reassignment must NOT overwrite existing delivery item prices (neither CATALOG nor UNPRICED)
+  const reassignDeliveryCreate = await requestJson("/api/deliveries", {
+    method: "POST",
+    jar: adminJar,
+    body: {
+      shopId: shop._id.toString(),
+      deliveryPersonnelId: driverC._id.toString(),
+      items: [
+        {
+          inventoryItemId: pricedWhiteEggs._id.toString(),
+          requestedQuantity: 1,
+          requestedUnit: INVENTORY_UNITS.TRAYS, // frozen at current catalog price 900
+        },
+        {
+          inventoryItemId: unpricedEggs._id.toString(),
+          requestedQuantity: 1,
+          requestedUnit: INVENTORY_UNITS.TRAYS, // frozen as UNPRICED (null)
+        },
+      ],
+    },
+  });
+  assert.equal(reassignDeliveryCreate.response.status, 201);
+  const reassignDelId = reassignDeliveryCreate.data.data.delivery.id;
+
+  // Driver C rejects assignment
+  assert.equal(
+    (
+      await requestJson(`/api/deliveries/${reassignDelId}/reject`, {
+        method: "POST",
+        jar: driverCJar,
+        body: { reason: "Vehicle issue" },
+      })
+    ).response.status,
+    200
+  );
+
+  // Admin changes catalog prices AFTER creation and BEFORE reassignment
+  assert.equal(
+    (
+      await requestJson(`/api/inventory/${pricedWhiteEggs._id}`, {
+        method: "PATCH",
+        jar: adminJar,
+        body: { pricePerEggPaise: 1200 },
+      })
+    ).response.status,
+    200
+  );
+  assert.equal(
+    (
+      await requestJson(`/api/inventory/${unpricedEggs._id}`, {
+        method: "PATCH",
+        jar: adminJar,
+        body: { pricePerEggPaise: 500 },
+      })
+    ).response.status,
+    200
+  );
+
+  // Reassign to Driver D -> frozen prices MUST stay 900 (CATALOG) and null (UNPRICED)
+  const reassignRes = await requestJson(
+    `/api/deliveries/${reassignDelId}/reassign`,
+    {
+      method: "POST",
+      jar: adminJar,
+      body: { deliveryPersonnelId: driverD._id.toString() },
+    }
+  );
+  assert.equal(reassignRes.response.status, 200);
+  const reassignedItems = reassignRes.data.data.delivery.items;
+  assert.equal(reassignedItems[0].pricePerEggPaise, 900);
+  assert.equal(reassignedItems[0].priceSource, PRICE_SOURCES.CATALOG);
+  assert.equal(reassignedItems[1].pricePerEggPaise, null);
+  assert.equal(reassignedItems[1].priceSource, PRICE_SOURCES.UNPRICED);
+
+  // Clean up driver D assignment via pre-dispatch cancel so driver D is free for next test
+  assert.equal(
+    (
+      await requestJson(`/api/deliveries/${reassignDelId}/cancel`, {
+        method: "POST",
+        jar: adminJar,
+        body: { reason: "Audit reassignment check complete" },
+      })
+    ).response.status,
+    200
+  );
+
+  // 2) Payment status precedence + verify-vs-reject race + PaymentRecord sum consistency
+  // Create reconciled delivery: 1 tray pricedBrownEggs (override 500 paise/egg -> 24 * 500 = 12000 paise)
+  const del2Id = await createReconciledDelivery({
+    driver: driverD,
+    driverJar: driverDJar,
+    deliveryItems: [
+      {
+        inventoryItemId: pricedBrownEggs._id.toString(),
+        requestedQuantity: 1,
+        requestedUnit: INVENTORY_UNITS.TRAYS,
+        overridePricePerEggPaise: 500,
+        priceOverrideReason: "Audit precedence test pricing",
+      },
+    ],
+    reconciliationItems: [
+      {
+        inventoryItemId: pricedBrownEggs._id.toString(),
+        deliveredEggs: 24,
+        undeliveredEggs: 0,
+        damagedEggs: 0,
+      },
+    ],
+  });
+
+  // Initial: UNPAID
+  let ov = await requestJson(`/api/deliveries/${del2Id}/payments`, {
+    jar: driverDJar,
+  });
+  assert.equal(ov.data.data.financialSummary.paymentStatus, DELIVERY_PAYMENT_STATUSES.UNPAID);
+
+  // Submit P1 (4000) -> PENDING_VERIFICATION
+  const p1 = await requestJson(`/api/deliveries/${del2Id}/payments`, {
+    method: "POST",
+    jar: driverDJar,
+    body: { paymentMethod: PAYMENT_METHODS.CASH, amountPaise: 4000 },
+  });
+  assert.equal(p1.response.status, 201);
+  assert.equal(
+    p1.data.data.delivery.paymentStatus,
+    DELIVERY_PAYMENT_STATUSES.PENDING_VERIFICATION
+  );
+
+  // Reject P1 -> REJECTED (no verified or pending, rejected history exists)
+  const p1Reject = await requestJson(
+    `/api/deliveries/payments/${p1.data.data.payment.id}/reject`,
+    {
+      method: "POST",
+      jar: adminJar,
+      body: { reason: "Short cash receipt" },
+    }
+  );
+  assert.equal(p1Reject.response.status, 200);
+  assert.equal(
+    p1Reject.data.data.delivery.paymentStatus,
+    DELIVERY_PAYMENT_STATUSES.REJECTED
+  );
+  assert.equal(p1Reject.data.data.financialSummary.outstandingPaise, 12000);
+  assert.equal(p1Reject.data.data.financialSummary.availableHeadroomPaise, 12000);
+
+  // Submit P2 (5000) -> PENDING_VERIFICATION (takes precedence over REJECTED)
+  const p2 = await requestJson(`/api/deliveries/${del2Id}/payments`, {
+    method: "POST",
+    jar: driverDJar,
+    body: { paymentMethod: PAYMENT_METHODS.CASH, amountPaise: 5000 },
+  });
+  assert.equal(p2.response.status, 201);
+  assert.equal(
+    p2.data.data.delivery.paymentStatus,
+    DELIVERY_PAYMENT_STATUSES.PENDING_VERIFICATION
+  );
+
+  // Concurrent Verify vs Reject race on P2 -> strictly [200, 409]
+  const [vrVerify, vrReject] = await Promise.all([
+    requestJson(`/api/deliveries/payments/${p2.data.data.payment.id}/verify`, {
+      method: "POST",
+      jar: adminJar,
+      body: { notes: "Admin 1 verify" },
+    }),
+    requestJson(`/api/deliveries/payments/${p2.data.data.payment.id}/reject`, {
+      method: "POST",
+      jar: admin2Jar,
+      body: { reason: "Admin 2 concurrent reject" },
+    }),
+  ]);
+  assert.deepEqual(
+    [vrVerify.response.status, vrReject.response.status].sort(),
+    [200, 409]
+  );
+
+  // Ensure verified partial baseline (verify P2 if reject won race)
+  if (vrReject.response.status === 200) {
+    const p2Replacement = await requestJson(`/api/deliveries/${del2Id}/payments`, {
+      method: "POST",
+      jar: driverDJar,
+      body: { paymentMethod: PAYMENT_METHODS.CASH, amountPaise: 5000 },
+    });
+    assert.equal(p2Replacement.response.status, 201);
+    assert.equal(
+      (
+        await requestJson(
+          `/api/deliveries/payments/${p2Replacement.data.data.payment.id}/verify`,
+          { method: "POST", jar: adminJar, body: {} }
+        )
+      ).response.status,
+      200
+    );
+  }
+
+  // After partial verification with 0 pending -> PARTIALLY_PAID
+  ov = await requestJson(`/api/deliveries/${del2Id}/payments`, {
+    jar: driverDJar,
+  });
+  assert.equal(
+    ov.data.data.financialSummary.paymentStatus,
+    DELIVERY_PAYMENT_STATUSES.PARTIALLY_PAID
+  );
+  assert.equal(ov.data.data.financialSummary.verifiedPaidPaise, 5000);
+
+  // Submit P3 (3000) while P2 already verified -> MUST become PENDING_VERIFICATION (precedence over PARTIALLY_PAID)
+  const p3 = await requestJson(`/api/deliveries/${del2Id}/payments`, {
+    method: "POST",
+    jar: driverDJar,
+    body: {
+      paymentMethod: PAYMENT_METHODS.UPI,
+      amountPaise: 3000,
+      transactionReference: "UTR-AUDIT-P3",
+    },
+  });
+  assert.equal(p3.response.status, 201);
+  assert.equal(
+    p3.data.data.delivery.paymentStatus,
+    DELIVERY_PAYMENT_STATUSES.PENDING_VERIFICATION
+  );
+  assert.equal(p3.data.data.financialSummary.availableHeadroomPaise, 4000);
+
+  // Reject P3 -> MUST return to PARTIALLY_PAID (and retain 5000 verified, free P3's 3000 headroom)
+  const p3Reject = await requestJson(
+    `/api/deliveries/payments/${p3.data.data.payment.id}/reject`,
+    {
+      method: "POST",
+      jar: adminJar,
+      body: { reason: "UTR mismatch on statement" },
+    }
+  );
+  assert.equal(p3Reject.response.status, 200);
+  assert.equal(
+    p3Reject.data.data.delivery.paymentStatus,
+    DELIVERY_PAYMENT_STATUSES.PARTIALLY_PAID
+  );
+  assert.equal(p3Reject.data.data.financialSummary.verifiedPaidPaise, 5000);
+  assert.equal(p3Reject.data.data.financialSummary.availableHeadroomPaise, 7000);
+  assert.equal(
+    p3Reject.data.data.delivery.deliveryStatus,
+    DELIVERY_STATUSES.RECONCILED
+  );
+
+  // Verify Delivery fields strictly equal raw PaymentRecord aggregation in MongoDB
+  const [dbDel2, dbPayments2] = await Promise.all([
+    Delivery.findById(del2Id).lean(),
+    PaymentRecord.find({ delivery: del2Id }).lean(),
+  ]);
+  const expectedVerified = dbPayments2
+    .filter((p) => p.verificationStatus === PAYMENT_VERIFICATION_STATUSES.VERIFIED)
+    .reduce((s, p) => s + p.amountPaise, 0);
+  const expectedPending = dbPayments2
+    .filter(
+      (p) =>
+        p.verificationStatus === PAYMENT_VERIFICATION_STATUSES.PENDING_VERIFICATION
+    )
+    .reduce((s, p) => s + p.amountPaise, 0);
+  const expectedRejected = dbPayments2
+    .filter((p) => p.verificationStatus === PAYMENT_VERIFICATION_STATUSES.REJECTED)
+    .reduce((s, p) => s + p.amountPaise, 0);
+
+  assert.equal(dbDel2.verifiedPaidPaise, expectedVerified);
+  assert.equal(dbDel2.pendingVerificationPaise, expectedPending);
+  assert.equal(dbDel2.rejectedPaymentPaise, expectedRejected);
+  assert.equal(dbDel2.outstandingPaise, 12000 - expectedVerified);
+
+  // 3) Simulate Cloudinary deletion failure during DB transaction rollback:
+  // Original DB error surfaces cleanly AND orphan asset metadata is logged safely without secrets/URLs
+  const orphanEvents = [];
+  const uploadedOrphanIds = [];
+  setEvidenceStorageAdapter({
+    async uploadEvidence({ buffer, deliveryId: dId, validatedMeta }) {
+      const publicId = `green-valley-eggs/test/payment-evidence/${dId}/orphan-${crypto.randomUUID()}`;
+      uploadedOrphanIds.push(publicId);
+      return {
+        storageProvider: "CLOUDINARY",
+        publicId,
+        assetId: `asset_orphan_${buffer.length}`,
+        originalFilename: validatedMeta.originalFilename,
+        format: validatedMeta.format,
+        mimeType: validatedMeta.mimeType,
+        bytes: validatedMeta.bytes,
+        width: 400,
+        height: 400,
+        resourceType: "image",
+        deliveryType: "authenticated",
+      };
+    },
+    async fetchEvidenceBuffer() {
+      throw new Error("Unused");
+    },
+    async destroyEvidence() {
+      throw new Error("Simulated Cloudinary destroy outage");
+    },
+  });
+  setOrphanCleanupFailureObserver((payload) => {
+    orphanEvents.push(payload);
+  });
+
+  try {
+    await assert.rejects(
+      submitDeliveryPayment({
+        deliveryId: del2Id,
+        payload: { paymentMethod: PAYMENT_METHODS.CASH, amountPaise: 2000 },
+        file: {
+          buffer: VALID_PNG_BYTES,
+          mimetype: "image/png",
+          originalname: "orphan-test.png",
+        },
+        actingUser: driverD,
+        beforeCommitHook: async () => {
+          throw new Error("Simulated DB failure with destroy outage");
+        },
+      }),
+      /Simulated DB failure with destroy outage/
+    );
+
+    assert.equal(orphanEvents.length, 1);
+    assert.equal(orphanEvents[0].orphanCleanupRequired, true);
+    assert.equal(orphanEvents[0].publicId, uploadedOrphanIds[0]);
+    assert.equal(orphanEvents[0].deliveryId, del2Id);
+    assert.equal(orphanEvents[0].errorMessage, "Simulated Cloudinary destroy outage");
+    assert.equal("signedUrl" in orphanEvents[0], false);
+    assert.equal("api_secret" in orphanEvents[0], false);
+  } finally {
+    resetEvidenceStorageAdapter();
+  }
 });

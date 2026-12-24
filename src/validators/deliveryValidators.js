@@ -3,6 +3,7 @@ import {
   ASSIGNMENT_STATUS_LIST,
   DELIVERY_STATUS_LIST,
   RESERVATION_STATUS_LIST,
+  RETURN_STATUS_LIST,
 } from "../constants/delivery.js";
 import { INVENTORY_UNIT_LIST } from "../constants/inventory.js";
 
@@ -179,6 +180,7 @@ export const listDeliveriesQuerySchema = z
     deliveryStatus: z.enum(DELIVERY_STATUS_LIST).optional(),
     assignmentStatus: z.enum(ASSIGNMENT_STATUS_LIST).optional(),
     reservationStatus: z.enum(RESERVATION_STATUS_LIST).optional(),
+    returnStatus: z.enum(RETURN_STATUS_LIST).optional(),
     shopId: objectIdSchema("shop ID").optional(),
     deliveryPersonnelId: objectIdSchema("delivery personnel ID").optional(),
     expiredOnly: z.enum(["true", "false"]).optional(),

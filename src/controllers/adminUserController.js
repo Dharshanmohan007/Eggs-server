@@ -1,13 +1,27 @@
 import {
   approveUserAccount,
+  createUserByAdmin,
   getUserDetails,
   listUsers,
   reactivateUserAccount,
   rejectUserAccount,
   suspendUserAccount,
 } from "../services/adminUserService.js";
-import { sendPaginated, sendSuccess } from "../utils/apiResponse.js";
+import { sendCreated, sendPaginated, sendSuccess } from "../utils/apiResponse.js";
 import asyncHandler from "../utils/asyncHandler.js";
+
+export const createUser = asyncHandler(async (req, res) => {
+  const user = await createUserByAdmin({
+    payload: req.body,
+    actingUser: req.user,
+    ipAddress: req.ip || null,
+  });
+
+  return sendCreated(res, {
+    message: "User account created and activated successfully",
+    data: { user },
+  });
+});
 
 export const getUsers = asyncHandler(async (req, res) => {
   const result = await listUsers(req.validatedQuery || req.query);

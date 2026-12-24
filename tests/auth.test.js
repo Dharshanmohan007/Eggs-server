@@ -33,7 +33,6 @@ const { disconnectDatabase } = await import("../src/config/db.js");
 const { createApp } = await import("../src/app.js");
 const User = (await import("../src/models/User.js")).default;
 const RefreshToken = (await import("../src/models/RefreshToken.js")).default;
-const AdminInvitation = (await import("../src/models/AdminInvitation.js")).default;
 const AuditLog = (await import("../src/models/AuditLog.js")).default;
 const Notification = (await import("../src/models/Notification.js")).default;
 const { seedInitialAccounts } = await import("../src/seeders/seed.js");
@@ -133,7 +132,6 @@ before(async () => {
   await Promise.all([
     User.init(),
     RefreshToken.init(),
-    AdminInvitation.init(),
     AuditLog.init(),
     Notification.init(),
   ]);
@@ -253,8 +251,20 @@ test("3. Invalid credentials return generic 401 message for wrong password or un
   assert.equal(unknownEmail.data.message, "Invalid email or password");
 });
 
-test("4. Delivery signup sets PENDING_APPROVAL, notifies admins, and rejects duplicates or mass-assignment", async () => {
-  const massAssignRes = await requestJson("/api/auth/signup/delivery", {
+test("4. Public delivery signup is disabled; Admin self-registration activates ADMIN and blocks mass-assignment or duplicates", async () => {
+  const removedDeliverySignup = await requestJson("/api/auth/signup/delivery", {
+    method: "POST",
+    body: {
+      fullName: "Public Driver",
+      email: "public.driver@example.com",
+      phone: "+919222222200",
+      password: "Driver!Password1",
+      confirmPassword: "Driver!Password1",
+    },
+  });
+  assert.equal(removedDeliverySignup.response.status, 404);
+
+  const massAssignRes = await requestJson("/api/auth/signup/admin", {
     method: "POST",
     body: {
       fullName: "Sneaky User",
@@ -267,56 +277,71 @@ test("4. Delivery signup sets PENDING_APPROVAL, notifies admins, and rejects dup
   });
   assert.equal(massAssignRes.response.status, 400);
 
-  const signupRes = await requestJson("/api/auth/signup/delivery", {
+  const signupRes = await requestJson("/api/auth/signup/admin", {
     method: "POST",
     body: {
-      fullName: "Ravi Delivery",
-      email: "ravi.driver@example.com",
+      fullName: "Registered Operations Admin",
+      email: "ops.admin@example.com",
       phone: "+91 92222 22202",
-      password: "Driver!Password1",
-      confirmPassword: "Driver!Password1",
-      address: "14 Market Road",
+      password: "Admin!Password1",
+      confirmPassword: "Admin!Password1",
     },
   });
 
   assert.equal(signupRes.response.status, 201);
-  assert.equal(signupRes.data.data.user.role, "DELIVERY_PERSONNEL");
-  assert.equal(signupRes.data.data.user.accountStatus, "PENDING_APPROVAL");
-  assert.equal(signupRes.data.data.user.approvalStatus, "PENDING");
-  pendingDeliveryUserId = signupRes.data.data.user.id;
+  assert.equal(signupRes.data.data.user.role, "ADMIN");
+  assert.equal(signupRes.data.data.user.accountStatus, "ACTIVE");
+  assert.equal(signupRes.data.data.user.approvalStatus, "APPROVED");
 
-  const adminNotifs = await Notification.find({
-    type: "NEW_DELIVERY_SIGNUP",
-    relatedEntityId: pendingDeliveryUserId,
+  const immediateAdminLogin = await requestJson("/api/auth/login", {
+    method: "POST",
+    body: {
+      email: "ops.admin@example.com",
+      password: "Admin!Password1",
+    },
   });
-  assert.equal(adminNotifs.length, 1);
+  assert.equal(immediateAdminLogin.response.status, 200);
+  assert.equal(immediateAdminLogin.data.data.user.role, "ADMIN");
 
-  const dupEmailRes = await requestJson("/api/auth/signup/delivery", {
+  const dupEmailRes = await requestJson("/api/auth/signup/admin", {
     method: "POST",
     body: {
       fullName: "Duplicate Email",
-      email: "ravi.driver@example.com",
+      email: "ops.admin@example.com",
       phone: "+919222222209",
-      password: "Driver!Password1",
-      confirmPassword: "Driver!Password1",
+      password: "Admin!Password1",
+      confirmPassword: "Admin!Password1",
     },
   });
   assert.equal(dupEmailRes.response.status, 409);
 
-  const dupPhoneRes = await requestJson("/api/auth/signup/delivery", {
+  const dupPhoneRes = await requestJson("/api/auth/signup/admin", {
     method: "POST",
     body: {
       fullName: "Duplicate Phone",
-      email: "other.driver@example.com",
+      email: "other.admin@example.com",
       phone: "+919222222202",
-      password: "Driver!Password1",
-      confirmPassword: "Driver!Password1",
+      password: "Admin!Password1",
+      confirmPassword: "Admin!Password1",
     },
   });
   assert.equal(dupPhoneRes.response.status, 409);
 });
 
-test("5. Pending delivery account login is rejected without issuing cookies", async () => {
+test("5. Pending account login is rejected without issuing cookies", async () => {
+  const pendingDriver = await User.create({
+    fullName: "Ravi Delivery",
+    email: "ravi.driver@example.com",
+    phone: "+919222222215",
+    password: "Driver!Password1",
+    role: "DELIVERY_PERSONNEL",
+    accountStatus: "PENDING_APPROVAL",
+    approvalStatus: "PENDING",
+    availabilityStatus: "INACTIVE",
+    mustChangePassword: false,
+  });
+  pendingDeliveryUserId = pendingDriver._id.toString();
+
   const loginRes = await requestJson("/api/auth/login", {
     method: "POST",
     body: {
@@ -379,77 +404,131 @@ test("6. Admin approval enables delivery login and enforces RBAC cross-role isol
   assert.equal(adminToDelivery.response.status, 403);
 });
 
-test("7. Unauthorized admin signup is rejected; invited admin remains pending until SUPER_ADMIN approves", async () => {
-  const unauthSignup = await requestJson("/api/auth/signup/admin", {
-    method: "POST",
-    body: {
-      fullName: "Rogue Admin",
-      email: "rogue.admin@example.com",
-      phone: "+919333333301",
-      password: "Admin!Password1",
-      confirmPassword: "Admin!Password1",
-      invitationToken: "invalid-token-value-12345",
-    },
-  });
-  assert.equal(unauthSignup.response.status, 403);
-  assert.equal(unauthSignup.data.error.code, "ADMIN_SIGNUP_UNAUTHORIZED");
-
-  // Delivery user cannot issue admin invitation
-  const deliveryInviteTry = await requestJson("/api/auth/invitations/admin", {
-    method: "POST",
-    jar: approvedDeliveryJar,
-    body: { email: "staff.admin@example.com" },
-  });
-  assert.equal(deliveryInviteTry.response.status, 403);
-
-  // SUPER_ADMIN issues invitation
-  const inviteRes = await requestJson("/api/auth/invitations/admin", {
+test("7. Admin invitation endpoints are removed; Admin creates delivery and staff admin credentials directly", async () => {
+  // Removed admin invitation endpoint returns 404
+  const removedInvite = await requestJson("/api/auth/invitations/admin", {
     method: "POST",
     jar: adminJar,
     body: { email: "staff.admin@example.com" },
   });
-  assert.equal(inviteRes.response.status, 201);
-  const invitationToken = inviteRes.data.data.invitation.invitationToken;
+  assert.equal(removedInvite.response.status, 404);
 
-  const adminSignupRes = await requestJson("/api/auth/signup/admin", {
+  // Delivery user cannot create user credentials via admin endpoint
+  const deliveryCreateTry = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: approvedDeliveryJar,
+    body: {
+      role: "DELIVERY_PERSONNEL",
+      fullName: "Blocked Driver",
+      email: "blocked.driver@example.com",
+      phone: "+919333333399",
+      password: "Driver!Password1",
+    },
+  });
+  assert.equal(deliveryCreateTry.response.status, 403);
+
+  // Escalation to SUPER_ADMIN is rejected
+  const superAdminEscalation = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: adminJar,
+    body: {
+      role: "SUPER_ADMIN",
+      fullName: "Escalated Admin",
+      email: "escalated@example.com",
+      phone: "+919333333398",
+      password: "Admin!Password1",
+    },
+  });
+  assert.equal(superAdminEscalation.response.status, 400);
+
+  // Admin creates active Delivery Personnel credentials directly
+  const createdDriverRes = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: adminJar,
+    body: {
+      role: "DELIVERY_PERSONNEL",
+      fullName: "Direct Created Driver",
+      email: "direct.driver@example.com",
+      phone: "+919333333304",
+      password: "TempDriver!2026",
+      address: "18 Warehouse Lane",
+      mustChangePassword: true,
+    },
+  });
+  assert.equal(createdDriverRes.response.status, 201);
+  assert.equal(createdDriverRes.data.data.user.role, "DELIVERY_PERSONNEL");
+  assert.equal(createdDriverRes.data.data.user.accountStatus, "ACTIVE");
+  assert.equal(createdDriverRes.data.data.user.approvalStatus, "APPROVED");
+  assert.equal(createdDriverRes.data.data.user.availabilityStatus, "AVAILABLE");
+  assert.equal(createdDriverRes.data.data.user.mustChangePassword, true);
+  assert.equal(createdDriverRes.data.data.user.password, undefined);
+
+  // Duplicate email/phone rejected 409
+  const duplicateCreateRes = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: adminJar,
+    body: {
+      role: "DELIVERY_PERSONNEL",
+      fullName: "Duplicate Driver",
+      email: "direct.driver@example.com",
+      phone: "+919333333305",
+      password: "TempDriver!2026",
+    },
+  });
+  assert.equal(duplicateCreateRes.response.status, 409);
+
+  // Admin-created driver can sign in immediately with provided credentials
+  const driverLogin = await requestJson("/api/auth/login", {
     method: "POST",
     body: {
+      email: "direct.driver@example.com",
+      password: "TempDriver!2026",
+    },
+  });
+  assert.equal(driverLogin.response.status, 200);
+  assert.equal(driverLogin.data.data.user.mustChangePassword, true);
+
+  // Admin creates full-access ADMIN user directly
+  const createdAdminRes = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: adminJar,
+    body: {
+      role: "ADMIN",
       fullName: "Staff Admin",
       email: "staff.admin@example.com",
       phone: "+919333333302",
       password: "Staff!Password1",
-      confirmPassword: "Staff!Password1",
-      invitationToken,
+      mustChangePassword: false,
     },
   });
-  assert.equal(adminSignupRes.response.status, 201);
-  assert.equal(adminSignupRes.data.data.user.role, "ADMIN");
-  assert.equal(adminSignupRes.data.data.user.accountStatus, "PENDING_APPROVAL");
+  assert.equal(createdAdminRes.response.status, 201);
+  assert.equal(createdAdminRes.data.data.user.role, "ADMIN");
+  assert.equal(createdAdminRes.data.data.user.accountStatus, "ACTIVE");
+  assert.equal(createdAdminRes.data.data.user.approvalStatus, "APPROVED");
 
-  // Cannot log in before SUPER_ADMIN approval
-  const pendingAdminLogin = await requestJson("/api/auth/login", {
+  // Full-access ADMIN can sign in and create a delivery personnel account
+  const staffAdminLogin = await requestJson("/api/auth/login", {
     method: "POST",
     body: {
       email: "staff.admin@example.com",
       password: "Staff!Password1",
     },
   });
-  assert.equal(pendingAdminLogin.response.status, 403);
-  assert.equal(pendingAdminLogin.data.error.code, "ACCOUNT_PENDING_APPROVAL");
+  assert.equal(staffAdminLogin.response.status, 200);
 
-  // Reuse of same invitation token fails
-  const reuseInvite = await requestJson("/api/auth/signup/admin", {
+  const staffCreatedDriver = await requestJson("/api/admin/users", {
     method: "POST",
+    jar: staffAdminLogin.jar,
     body: {
-      fullName: "Reuse Admin",
-      email: "staff.admin@example.com",
-      phone: "+919333333303",
-      password: "Staff!Password1",
-      confirmPassword: "Staff!Password1",
-      invitationToken,
+      role: "DELIVERY_PERSONNEL",
+      fullName: "Staff Created Driver",
+      email: "staff.created.driver@example.com",
+      phone: "+919333333306",
+      password: "StaffDriver!2026",
+      mustChangePassword: false,
     },
   });
-  assert.equal(reuseInvite.response.status, 403);
+  assert.equal(staffCreatedDriver.response.status, 201);
 });
 
 test("8. Refresh token rotation works and replay detection revokes token family", async () => {
@@ -612,18 +691,18 @@ test("11. Password reset workflow updates password and revokes active tokens", a
 });
 
 test("12. Admin rejection prevents login and rate limiter returns 429 on burst", async () => {
-  const signupRes = await requestJson("/api/auth/signup/delivery", {
-    method: "POST",
-    body: {
-      fullName: "Rejected Driver",
-      email: "rejected.driver@example.com",
-      phone: "+919444444401",
-      password: "Driver!Password1",
-      confirmPassword: "Driver!Password1",
-    },
+  const pendingRejectTarget = await User.create({
+    fullName: "Rejected Driver",
+    email: "rejected.driver@example.com",
+    phone: "+919444444401",
+    password: "Driver!Password1",
+    role: "DELIVERY_PERSONNEL",
+    accountStatus: "PENDING_APPROVAL",
+    approvalStatus: "PENDING",
+    availabilityStatus: "INACTIVE",
+    mustChangePassword: false,
   });
-  assert.equal(signupRes.response.status, 201);
-  const rejectedId = signupRes.data.data.user.id;
+  const rejectedId = pendingRejectTarget._id.toString();
 
   const rejectRes = await requestJson(`/api/admin/users/${rejectedId}/reject`, {
     method: "PATCH",
@@ -710,11 +789,17 @@ test("13. CSRF protection rejects mismatched Origin/Referer and missing/invalid 
   assert.equal(badRefererBody.error.code, "CSRF_ORIGIN_MISMATCH");
 
   // Missing X-CSRF-Token on cookie-authenticated mutation rejected
-  const missingCsrfRes = await requestJson("/api/auth/invitations/admin", {
+  const missingCsrfRes = await requestJson("/api/admin/users", {
     method: "POST",
     jar: adminJar,
     includeCsrf: false,
-    body: { email: "blocked.by.csrf@example.com" },
+    body: {
+      role: "DELIVERY_PERSONNEL",
+      fullName: "CSRF Blocked User",
+      email: "blocked.by.csrf@example.com",
+      phone: "+919333333377",
+      password: "CsrfBlocked!2026",
+    },
   });
   assert.equal(missingCsrfRes.response.status, 403);
   assert.equal(missingCsrfRes.data.error.code, "CSRF_TOKEN_INVALID");

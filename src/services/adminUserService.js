@@ -7,6 +7,7 @@ import {
 } from "../constants/auth.js";
 import AuditLog from "../models/AuditLog.js";
 import RefreshToken from "../models/RefreshToken.js";
+import Shop from "../models/Shop.js";
 import User from "../models/User.js";
 import AppError from "../utils/AppError.js";
 import { escapeRegex } from "../utils/duration.js";
@@ -17,20 +18,94 @@ import { createNotification } from "./notificationService.js";
 const assertAdminCanManageTarget = (actingUser, targetUser) => {
   if (targetUser.role === ROLES.SUPER_ADMIN) {
     throw AppError.forbidden(
-      "SUPER_ADMIN accounts cannot be modified through this endpoint",
+      "Primary system administrator accounts cannot be modified through this endpoint",
+      "FORBIDDEN"
+    );
+  }
+};
+
+export const createUserByAdmin = async ({
+  payload,
+  actingUser,
+  ipAddress = null,
+}) => {
+  const {
+    role = ROLES.DELIVERY_PERSONNEL,
+    fullName,
+    email,
+    phone,
+    password,
+    address = "",
+    mustChangePassword = true,
+  } = payload;
+
+  if (![ROLES.DELIVERY_PERSONNEL, ROLES.ADMIN].includes(role)) {
+    throw AppError.forbidden(
+      "Only DELIVERY_PERSONNEL or ADMIN accounts can be created here",
       "FORBIDDEN"
     );
   }
 
-  if (
-    targetUser.role === ROLES.ADMIN &&
-    actingUser.role !== ROLES.SUPER_ADMIN
-  ) {
-    throw AppError.forbidden(
-      "Only SUPER_ADMIN can approve, reject, or suspend ADMIN accounts",
-      "FORBIDDEN"
+  const existing = await User.findOne({
+    $or: [{ email }, { phone }],
+  })
+    .select("_id")
+    .lean();
+
+  if (existing) {
+    throw AppError.conflict(
+      "An account with this email or phone number already exists",
+      "DUPLICATE_USER"
     );
   }
+
+  const createdUser = await User.create({
+    fullName,
+    email,
+    phone,
+    password,
+    role,
+    accountStatus: ACCOUNT_STATUSES.ACTIVE,
+    approvalStatus: APPROVAL_STATUSES.APPROVED,
+    approvedBy: actingUser._id,
+    approvedAt: new Date(),
+    availabilityStatus:
+      role === ROLES.DELIVERY_PERSONNEL
+        ? DELIVERY_AVAILABILITY.AVAILABLE
+        : DELIVERY_AVAILABILITY.INACTIVE,
+    address: address ? address.trim() : null,
+    mustChangePassword: Boolean(mustChangePassword),
+  });
+
+  await createNotification({
+    recipient: createdUser._id,
+    title:
+      role === ROLES.DELIVERY_PERSONNEL
+        ? "Delivery Account Created"
+        : "Administrator Account Created",
+    message: createdUser.mustChangePassword
+      ? "Your Green Valley Eggs account has been created by an administrator. Please update your password on first login."
+      : "Your Green Valley Eggs account has been created and activated by an administrator.",
+    type: NOTIFICATION_TYPES.ACCOUNT_APPROVED,
+    relatedEntityType: "User",
+    relatedEntityId: createdUser._id,
+  });
+
+  await recordAuditLog({
+    userId: actingUser._id,
+    action: "USER_CREATED_BY_ADMIN",
+    module: "USERS",
+    entityType: "User",
+    entityId: createdUser._id,
+    description: `Administrator created active ${createdUser.role} account for ${createdUser.email}`,
+    metadata: {
+      targetRole: createdUser.role,
+      mustChangePassword: Boolean(createdUser.mustChangePassword),
+    },
+    ipAddress,
+  });
+
+  return serializeUser(createdUser);
 };
 
 export const listUsers = async ({
@@ -95,6 +170,28 @@ export const approveUserAccount = async ({
     return serializeUser(targetUser);
   }
 
+  if (targetUser.role === ROLES.SHOPKEEPER) {
+    if (!targetUser.linkedShop) {
+      throw AppError.conflict(
+        "Cannot reactivate an unlinked shopkeeper account. Provision a shopkeeper on the target shop instead.",
+        "SHOPKEEPER_NOT_LINKED"
+      );
+    }
+    const linkedShop = await Shop.findById(targetUser.linkedShop)
+      .select("ownerUser")
+      .lean();
+    if (
+      !linkedShop ||
+      !linkedShop.ownerUser ||
+      linkedShop.ownerUser.toString() !== targetUser._id.toString()
+    ) {
+      throw AppError.conflict(
+        "Shop ownership linkage is no longer valid; cannot reactivate unlinked shopkeeper.",
+        "SHOP_OWNERSHIP_MISMATCH"
+      );
+    }
+  }
+
   targetUser.accountStatus = ACCOUNT_STATUSES.ACTIVE;
   targetUser.approvalStatus = APPROVAL_STATUSES.APPROVED;
   targetUser.approvedBy = actingUser._id;
@@ -142,6 +239,13 @@ export const rejectUserAccount = async ({
   reason,
   ipAddress = null,
 }) => {
+  if (actingUser._id.toString() === targetUserId) {
+    throw AppError.badRequest(
+      "You cannot reject your own account",
+      "CANNOT_REJECT_SELF"
+    );
+  }
+
   const targetUser = await User.findById(targetUserId);
   if (!targetUser) {
     throw AppError.notFound("User account not found", "USER_NOT_FOUND");
@@ -327,6 +431,28 @@ export const reactivateUserAccount = async ({
       "Only suspended accounts can be reactivated",
       "INVALID_STATUS_TRANSITION"
     );
+  }
+
+  if (targetUser.role === ROLES.SHOPKEEPER) {
+    if (!targetUser.linkedShop) {
+      throw AppError.conflict(
+        "Cannot reactivate an unlinked shopkeeper account. Provision a shopkeeper on the target shop instead.",
+        "SHOPKEEPER_NOT_LINKED"
+      );
+    }
+    const linkedShop = await Shop.findById(targetUser.linkedShop)
+      .select("ownerUser")
+      .lean();
+    if (
+      !linkedShop ||
+      !linkedShop.ownerUser ||
+      linkedShop.ownerUser.toString() !== targetUser._id.toString()
+    ) {
+      throw AppError.conflict(
+        "Shop ownership linkage is no longer valid; cannot reactivate unlinked shopkeeper.",
+        "SHOP_OWNERSHIP_MISMATCH"
+      );
+    }
   }
 
   targetUser.accountStatus = ACCOUNT_STATUSES.ACTIVE;

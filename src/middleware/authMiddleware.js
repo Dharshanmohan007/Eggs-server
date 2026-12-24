@@ -1,5 +1,6 @@
-import { ACCOUNT_STATUSES, APPROVAL_STATUSES } from "../constants/auth.js";
+import { ACCOUNT_STATUSES, APPROVAL_STATUSES, ROLES } from "../constants/auth.js";
 import RefreshToken from "../models/RefreshToken.js";
+import Shop, { SHOP_STATUSES } from "../models/Shop.js";
 import User from "../models/User.js";
 import AppError from "../utils/AppError.js";
 import asyncHandler from "../utils/asyncHandler.js";
@@ -78,6 +79,13 @@ export const authenticate = asyncHandler(async (req, _res, next) => {
     );
   }
 
+  if (user.activationPending) {
+    throw AppError.forbidden(
+      "Account activation is required before accessing the portal.",
+      "ACCOUNT_ACTIVATION_REQUIRED"
+    );
+  }
+
   req.user = user;
   next();
 });
@@ -107,6 +115,65 @@ export const requirePasswordUpdated = (req, _res, next) => {
       AppError.forbidden(
         "Password change is required before accessing operations",
         "PASSWORD_CHANGE_REQUIRED"
+      )
+    );
+  }
+
+  return next();
+};
+
+export const requireLinkedShopkeeper = asyncHandler(async (req, _res, next) => {
+  if (!req.user || req.user.role !== ROLES.SHOPKEEPER) {
+    throw AppError.forbidden(
+      "Only authorized shopkeeper accounts can access this resource",
+      "FORBIDDEN"
+    );
+  }
+
+  if (!req.user.linkedShop) {
+    throw AppError.forbidden(
+      "Your shopkeeper account is not linked to a shop.",
+      "SHOPKEEPER_NOT_LINKED"
+    );
+  }
+
+  const shop = await Shop.findById(req.user.linkedShop).lean();
+  if (!shop) {
+    throw AppError.forbidden(
+      "Linked shop record was not found.",
+      "LINKED_SHOP_NOT_FOUND"
+    );
+  }
+
+  if (
+    !shop.ownerUser ||
+    shop.ownerUser.toString() !== req.user._id.toString()
+  ) {
+    throw AppError.forbidden(
+      "Shop ownership linkage is invalid or has been revoked.",
+      "SHOP_OWNERSHIP_MISMATCH"
+    );
+  }
+
+  req.linkedShop = shop;
+  next();
+});
+
+export const requireActiveLinkedShop = (req, _res, next) => {
+  if (!req.linkedShop) {
+    return next(
+      AppError.forbidden(
+        "Shop ownership verification is required.",
+        "SHOPKEEPER_NOT_LINKED"
+      )
+    );
+  }
+
+  if (req.linkedShop.status !== SHOP_STATUSES.ACTIVE) {
+    return next(
+      AppError.forbidden(
+        "This shop is currently INACTIVE. Active business operations are disabled while historical records remain read-only.",
+        "SHOP_INACTIVE"
       )
     );
   }

@@ -5,12 +5,11 @@ import {
   ACCOUNT_STATUSES,
   APPROVAL_STATUSES,
   DELIVERY_AVAILABILITY,
-  NOTIFICATION_TYPES,
   ROLES,
 } from "../constants/auth.js";
-import AdminInvitation from "../models/AdminInvitation.js";
 import RefreshToken from "../models/RefreshToken.js";
-import User from "../models/User.js";
+import Shop from "../models/Shop.js";
+import User, { BCRYPT_SALT_ROUNDS } from "../models/User.js";
 import AppError from "../utils/AppError.js";
 import { parseDurationMs } from "../utils/duration.js";
 import {
@@ -22,7 +21,7 @@ import {
   verifyRefreshToken,
 } from "../utils/tokens.js";
 import { recordAuditLog } from "./auditService.js";
-import { notifyActiveAdmins } from "./notificationService.js";
+import { runTransaction } from "./inventoryService.js";
 
 // Valid bcrypt hash used for constant-time check when email is not registered.
 const DUMMY_BCRYPT_HASH =
@@ -37,6 +36,9 @@ export const serializeUser = (user) => ({
   accountStatus: user.accountStatus,
   approvalStatus: user.approvalStatus,
   availabilityStatus: user.availabilityStatus,
+  linkedShop: user.linkedShop?.toString?.() || null,
+  activationPending: Boolean(user.activationPending),
+  activatedAt: user.activatedAt || null,
   address: user.address,
   mustChangePassword: Boolean(user.mustChangePassword),
   lastLoginAt: user.lastLoginAt,
@@ -115,6 +117,30 @@ const assertAccountLoginAllowed = (user) => {
       "ACCOUNT_INACTIVE"
     );
   }
+
+  if (user.activationPending) {
+    throw AppError.forbidden(
+      "Account activation is required via your one-time setup link before signing in.",
+      "ACCOUNT_ACTIVATION_REQUIRED"
+    );
+  }
+};
+
+const assertShopkeeperLinkValid = async (user) => {
+  if (user.role !== ROLES.SHOPKEEPER) return;
+  if (!user.linkedShop) {
+    throw AppError.forbidden(
+      "Your shopkeeper account is not linked to a shop.",
+      "SHOPKEEPER_NOT_LINKED"
+    );
+  }
+  const shop = await Shop.findById(user.linkedShop).select("ownerUser status").lean();
+  if (!shop || !shop.ownerUser || shop.ownerUser.toString() !== user._id.toString()) {
+    throw AppError.forbidden(
+      "Shop ownership linkage is invalid or has been revoked.",
+      "SHOP_OWNERSHIP_MISMATCH"
+    );
+  }
 };
 
 export const loginUser = async ({
@@ -148,6 +174,7 @@ export const loginUser = async ({
   }
 
   assertAccountLoginAllowed(user);
+  await assertShopkeeperLinkValid(user);
 
   const now = new Date();
   await User.updateOne({ _id: user._id }, { $set: { lastLoginAt: now } });
@@ -177,12 +204,11 @@ export const loginUser = async ({
   };
 };
 
-export const signupDeliveryPersonnel = async ({
+export const registerAdminAccount = async ({
   fullName,
   email,
   phone,
   password,
-  address = "",
   ipAddress = null,
 }) => {
   const existing = await User.findOne({
@@ -198,187 +224,27 @@ export const signupDeliveryPersonnel = async ({
     );
   }
 
-  const createdUser = await User.create({
-    fullName,
-    email,
-    phone,
-    password,
-    role: ROLES.DELIVERY_PERSONNEL,
-    accountStatus: ACCOUNT_STATUSES.PENDING_APPROVAL,
-    approvalStatus: APPROVAL_STATUSES.PENDING,
-    availabilityStatus: DELIVERY_AVAILABILITY.INACTIVE,
-    address: address || null,
-    mustChangePassword: false,
-  });
-
-  await notifyActiveAdmins({
-    title: "New Delivery Personnel Signup",
-    message: `${createdUser.fullName} (${createdUser.email}) registered and is awaiting approval.`,
-    type: NOTIFICATION_TYPES.NEW_DELIVERY_SIGNUP,
-    relatedEntityType: "User",
-    relatedEntityId: createdUser._id,
-  });
-
-  await recordAuditLog({
-    userId: createdUser._id,
-    action: "SIGNUP_DELIVERY",
-    module: "AUTH",
-    entityType: "User",
-    entityId: createdUser._id,
-    description: "Delivery personnel account registered and set to PENDING_APPROVAL",
-    metadata: { email: createdUser.email },
-    ipAddress,
-  });
-
-  return serializeUser(createdUser);
-};
-
-export const createAdminInvitation = async ({
-  email,
-  invitedByUser,
-  expiresInHours = 48,
-  ipAddress = null,
-}) => {
-  if (!invitedByUser || invitedByUser.role !== ROLES.SUPER_ADMIN) {
-    throw AppError.forbidden(
-      "Only SUPER_ADMIN can issue administrator invitations",
-      "FORBIDDEN"
-    );
-  }
-
-  const existingUser = await User.findOne({ email }).select("_id").lean();
-  if (existingUser) {
-    throw AppError.conflict(
-      "An account with this email already exists",
-      "DUPLICATE_USER"
-    );
-  }
-
-  await AdminInvitation.updateMany(
-    { email, usedAt: null, revokedAt: null },
-    { $set: { revokedAt: new Date() } }
-  );
-
-  const rawToken = generateOpaqueToken(24);
-  const invitation = await AdminInvitation.create({
-    email,
-    tokenHash: hashToken(rawToken),
-    roleToGrant: ROLES.ADMIN,
-    invitedBy: invitedByUser._id,
-    expiresAt: new Date(Date.now() + expiresInHours * 60 * 60 * 1000),
-  });
-
-  await recordAuditLog({
-    userId: invitedByUser._id,
-    action: "ADMIN_INVITE_CREATED",
-    module: "AUTH",
-    entityType: "AdminInvitation",
-    entityId: invitation._id,
-    description: `Admin invitation created for ${email}`,
-    metadata: { invitedEmail: email, expiresInHours },
-    ipAddress,
-  });
-
-  return {
-    id: invitation._id.toString(),
-    email: invitation.email,
-    roleToGrant: invitation.roleToGrant,
-    expiresAt: invitation.expiresAt,
-    invitationToken: rawToken,
-  };
-};
-
-export const signupAdminWithInvitation = async ({
-  fullName,
-  email,
-  phone,
-  password,
-  invitationToken,
-  ipAddress = null,
-}) => {
-  const tokenHash = hashToken(invitationToken);
-
-  const invitation = await AdminInvitation.findOne({
-    tokenHash,
-    email,
-    usedAt: null,
-    revokedAt: null,
-    expiresAt: { $gt: new Date() },
-  });
-
-  if (!invitation) {
-    await recordAuditLog({
-      userId: null,
-      action: "ADMIN_SIGNUP_UNAUTHORIZED",
-      module: "AUTH",
-      entityType: "AdminInvitation",
-      description: "Rejected unauthorized or invalid admin signup attempt",
-      metadata: { email },
-      ipAddress,
-    });
-    throw AppError.forbidden(
-      "A valid administrator invitation is required to register an admin account",
-      "ADMIN_SIGNUP_UNAUTHORIZED"
-    );
-  }
-
-  const existing = await User.findOne({
-    $or: [{ email }, { phone }],
-  })
-    .select("_id")
-    .lean();
-
-  if (existing) {
-    throw AppError.conflict(
-      "An account with this email or phone number already exists",
-      "DUPLICATE_USER"
-    );
-  }
-
-  // Newly registered admin accounts always remain pending approval until explicitly approved.
   const createdAdmin = await User.create({
     fullName,
     email,
     phone,
     password,
     role: ROLES.ADMIN,
-    accountStatus: ACCOUNT_STATUSES.PENDING_APPROVAL,
-    approvalStatus: APPROVAL_STATUSES.PENDING,
+    accountStatus: ACCOUNT_STATUSES.ACTIVE,
+    approvalStatus: APPROVAL_STATUSES.APPROVED,
+    approvedAt: new Date(),
     availabilityStatus: DELIVERY_AVAILABILITY.INACTIVE,
     mustChangePassword: false,
   });
 
-  const claimed = await AdminInvitation.findOneAndUpdate(
-    { _id: invitation._id, usedAt: null, revokedAt: null },
-    { $set: { usedAt: new Date(), usedBy: createdAdmin._id } }
-  );
-
-  if (!claimed) {
-    await User.deleteOne({ _id: createdAdmin._id });
-    throw AppError.forbidden(
-      "Administrator invitation has already been used",
-      "ADMIN_SIGNUP_UNAUTHORIZED"
-    );
-  }
-
-  await notifyActiveAdmins({
-    title: "New Admin Account Pending Approval",
-    message: `${createdAdmin.fullName} (${createdAdmin.email}) completed invited admin registration and awaits SUPER_ADMIN approval.`,
-    type: NOTIFICATION_TYPES.NEW_ADMIN_SIGNUP,
-    relatedEntityType: "User",
-    relatedEntityId: createdAdmin._id,
-    superAdminsOnly: true,
-  });
-
   await recordAuditLog({
     userId: createdAdmin._id,
-    action: "SIGNUP_ADMIN",
+    action: "REGISTER_ADMIN",
     module: "AUTH",
     entityType: "User",
     entityId: createdAdmin._id,
-    description:
-      "Invited admin account registered and set to PENDING_APPROVAL",
-    metadata: { email: createdAdmin.email, invitationId: invitation._id },
+    description: "Administrator account registered and activated",
+    metadata: { email: createdAdmin.email, role: createdAdmin.role },
     ipAddress,
   });
 
@@ -439,6 +305,13 @@ export const refreshUserSession = async ({
       );
     }
 
+    if (existingToken.revokedReason === "SHOP_UNLINKED") {
+      throw AppError.forbidden(
+        "Your shopkeeper account has been unlinked from its shop.",
+        "SHOPKEEPER_UNLINKED"
+      );
+    }
+
     if (existingToken.revokedReason === "LOGOUT") {
       throw AppError.unauthorized(
         "Session has been logged out",
@@ -482,6 +355,7 @@ export const refreshUserSession = async ({
   }
 
   assertAccountLoginAllowed(user);
+  await assertShopkeeperLinkValid(user);
 
   const newJti = generateOpaqueToken(16);
   const newAccessToken = signAccessToken(user, existingToken.familyId);
@@ -712,5 +586,113 @@ export const resetPasswordWithToken = async ({
     entityId: user._id,
     description: "Password reset completed and active sessions revoked",
     ipAddress,
+  });
+};
+
+export const activateShopkeeperAccount = async ({
+  token,
+  newPassword,
+  ipAddress = null,
+}) => {
+  const tokenHash = hashToken(token);
+  const now = new Date();
+  const hashedPassword = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
+
+  return runTransaction(async (session) => {
+    const user = await User.findOne({
+      activationTokenHash: tokenHash,
+      activationTokenExpiresAt: { $gt: now },
+    })
+      .select("+activationTokenHash +activationTokenExpiresAt")
+      .session(session);
+
+    if (!user || user.role !== ROLES.SHOPKEEPER || !user.activationPending) {
+      throw AppError.badRequest(
+        "Account activation link is invalid or has expired",
+        "INVALID_OR_EXPIRED_ACTIVATION_TOKEN"
+      );
+    }
+
+    if (
+      user.accountStatus !== ACCOUNT_STATUSES.ACTIVE ||
+      user.approvalStatus !== APPROVAL_STATUSES.APPROVED
+    ) {
+      throw AppError.forbidden(
+        "This shopkeeper account is not active for activation",
+        "ACCOUNT_INACTIVE"
+      );
+    }
+
+    if (!user.linkedShop) {
+      throw AppError.forbidden(
+        "This shopkeeper account is not linked to a shop",
+        "SHOPKEEPER_NOT_LINKED"
+      );
+    }
+
+    const shop = await Shop.findById(user.linkedShop).session(session);
+    if (
+      !shop ||
+      !shop.ownerUser ||
+      shop.ownerUser.toString() !== user._id.toString()
+    ) {
+      throw AppError.forbidden(
+        "Shop ownership linkage is no longer valid",
+        "SHOP_OWNERSHIP_MISMATCH"
+      );
+    }
+
+    const updatedUser = await User.findOneAndUpdate(
+      {
+        _id: user._id,
+        activationTokenHash: tokenHash,
+        activationPending: true,
+        __v: user.__v,
+      },
+      {
+        $set: {
+          password: hashedPassword,
+          passwordChangedAt: new Date(Date.now() - 1000),
+          activationTokenHash: null,
+          activationTokenExpiresAt: null,
+          activationPending: false,
+          activatedAt: now,
+          mustChangePassword: false,
+        },
+        $inc: { tokenVersion: 1, __v: 1 },
+      },
+      { session, returnDocument: "after" }
+    );
+
+    if (!updatedUser) {
+      throw AppError.badRequest(
+        "Account activation link has already been used or expired",
+        "INVALID_OR_EXPIRED_ACTIVATION_TOKEN"
+      );
+    }
+
+    await RefreshToken.updateMany(
+      { user: user._id, revokedAt: null },
+      { $set: { revokedAt: now, revokedReason: "ACCOUNT_ACTIVATED" } },
+      { session }
+    );
+
+    await recordAuditLog({
+      userId: user._id,
+      action: "SHOPKEEPER_ACCOUNT_ACTIVATED",
+      module: "AUTH",
+      entityType: "User",
+      entityId: user._id,
+      description: `Shopkeeper account activated for shop "${shop.shopName}"`,
+      metadata: {
+        role: ROLES.SHOPKEEPER,
+        linkedShopId: shop._id,
+      },
+      ipAddress,
+      session,
+      throwOnError: true,
+    });
+
+    return serializeUser(updatedUser);
   });
 };

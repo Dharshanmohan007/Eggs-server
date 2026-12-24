@@ -1,14 +1,13 @@
 import {
+  activateShopkeeperAccount,
   changeUserPassword,
-  createAdminInvitation,
   loginUser,
   logoutSession,
   refreshUserSession,
+  registerAdminAccount,
   requestPasswordReset,
   resetPasswordWithToken,
   serializeUser,
-  signupAdminWithInvitation,
-  signupDeliveryPersonnel,
 } from "../services/authService.js";
 import { sendCreated, sendSuccess } from "../utils/apiResponse.js";
 import asyncHandler from "../utils/asyncHandler.js";
@@ -55,44 +54,15 @@ export const login = asyncHandler(async (req, res) => {
   });
 });
 
-export const signupDelivery = asyncHandler(async (req, res) => {
-  const { ipAddress } = getClientMeta(req);
-  const user = await signupDeliveryPersonnel({
-    ...req.body,
-    ipAddress,
-  });
-
-  return sendCreated(res, {
-    message:
-      "Registration submitted. Your account is pending administrator approval.",
-    data: { user },
-  });
-});
-
-export const createInvitation = asyncHandler(async (req, res) => {
-  const { ipAddress } = getClientMeta(req);
-  const invitation = await createAdminInvitation({
-    ...req.body,
-    invitedByUser: req.user,
-    ipAddress,
-  });
-
-  return sendCreated(res, {
-    message: "Administrator invitation created",
-    data: { invitation },
-  });
-});
-
 export const signupAdmin = asyncHandler(async (req, res) => {
   const { ipAddress } = getClientMeta(req);
-  const user = await signupAdminWithInvitation({
+  const user = await registerAdminAccount({
     ...req.body,
     ipAddress,
   });
 
   return sendCreated(res, {
-    message:
-      "Admin registration submitted and awaiting SUPER_ADMIN approval.",
+    message: "Administrator account registered. You can now sign in.",
     data: { user },
   });
 });
@@ -200,5 +170,21 @@ export const resetPassword = asyncHandler(async (req, res) => {
 
   return sendSuccess(res, {
     message: "Password has been reset successfully. You may now sign in.",
+  });
+});
+
+export const activateAccount = asyncHandler(async (req, res) => {
+  const { ipAddress } = getClientMeta(req);
+  await activateShopkeeperAccount({
+    token: req.body.token,
+    newPassword: req.body.password,
+    ipAddress,
+  });
+
+  clearAuthCookies(res);
+
+  return sendSuccess(res, {
+    message:
+      "Shopkeeper account activated successfully. You may now sign in with your password.",
   });
 });

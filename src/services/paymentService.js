@@ -249,10 +249,10 @@ export const computePaymentBalancesFromRecords = (
   let paymentStatus;
   if (verifiedPaidPaise >= totalAmountDuePaise) {
     paymentStatus = DELIVERY_PAYMENT_STATUSES.PAID;
-  } else if (verifiedPaidPaise > 0) {
-    paymentStatus = DELIVERY_PAYMENT_STATUSES.PARTIALLY_PAID;
   } else if (pendingVerificationPaise > 0) {
     paymentStatus = DELIVERY_PAYMENT_STATUSES.PENDING_VERIFICATION;
+  } else if (verifiedPaidPaise > 0) {
+    paymentStatus = DELIVERY_PAYMENT_STATUSES.PARTIALLY_PAID;
   } else if (rejectedPaymentPaise > 0) {
     paymentStatus = DELIVERY_PAYMENT_STATUSES.REJECTED;
   } else {
@@ -268,6 +268,23 @@ export const computePaymentBalancesFromRecords = (
     availableHeadroomPaise,
     paymentStatus,
   };
+};
+
+const isDeliveryEligibleForPayments = (delivery, rec) => {
+  const approvedRec =
+    delivery.reconciliationStatus === RECONCILIATION_STATUSES.APPROVED &&
+    Boolean(rec && rec.status === RECONCILIATION_STATUSES.APPROVED);
+
+  if (!approvedRec) return false;
+
+  if (delivery.deliveryStatus === DELIVERY_STATUSES.RECONCILED) {
+    return true;
+  }
+
+  return (
+    delivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED &&
+    Boolean(delivery.creditClosure?.authorized)
+  );
 };
 
 const buildFinancialSummary = async (delivery, session = null) => {
@@ -287,10 +304,7 @@ const buildFinancialSummary = async (delivery, session = null) => {
   if (session) paymentsQuery.session(session);
   const payments = await paymentsQuery.lean();
 
-  const isReconciledAndApproved =
-    delivery.deliveryStatus === DELIVERY_STATUSES.RECONCILED &&
-    delivery.reconciliationStatus === RECONCILIATION_STATUSES.APPROVED &&
-    Boolean(rec && rec.status === RECONCILIATION_STATUSES.APPROVED);
+  const isReconciledAndApproved = isDeliveryEligibleForPayments(delivery, rec);
 
   const billing = isReconciledAndApproved
     ? computeAuthoritativeBilling(delivery, rec)
@@ -503,13 +517,22 @@ export const submitDeliveryPayment = async ({
     }
   }
 
+  const canAcceptPostClosureCredit =
+    preDelivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED &&
+    Boolean(preDelivery.creditClosure?.authorized);
+
   if (
-    preDelivery.deliveryStatus !== DELIVERY_STATUSES.RECONCILED ||
-    preDelivery.reconciliationStatus !== RECONCILIATION_STATUSES.APPROVED
+    preDelivery.reconciliationStatus !== RECONCILIATION_STATUSES.APPROVED ||
+    (preDelivery.deliveryStatus !== DELIVERY_STATUSES.RECONCILED &&
+      !canAcceptPostClosureCredit)
   ) {
     throw AppError.conflict(
-      "Payments can only be recorded after delivery quantity reconciliation is APPROVED",
-      "DELIVERY_NOT_RECONCILED"
+      preDelivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED
+        ? "Completed delivery cannot accept new payments without an authorized credit closure balance"
+        : "Payments can only be recorded after delivery quantity reconciliation is APPROVED",
+      preDelivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED
+        ? "DELIVERY_ALREADY_COMPLETED"
+        : "DELIVERY_NOT_RECONCILED"
     );
   }
 
@@ -620,13 +643,22 @@ export const submitDeliveryPayment = async ({
         }
       }
 
+      const allowCompletedCreditInTx =
+        delivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED &&
+        Boolean(delivery.creditClosure?.authorized);
+
       if (
-        delivery.deliveryStatus !== DELIVERY_STATUSES.RECONCILED ||
-        delivery.reconciliationStatus !== RECONCILIATION_STATUSES.APPROVED
+        delivery.reconciliationStatus !== RECONCILIATION_STATUSES.APPROVED ||
+        (delivery.deliveryStatus !== DELIVERY_STATUSES.RECONCILED &&
+          !allowCompletedCreditInTx)
       ) {
         throw AppError.conflict(
-          "Payments can only be recorded for RECONCILED deliveries",
-          "DELIVERY_NOT_RECONCILED"
+          delivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED
+            ? "Completed delivery cannot accept new payments without an authorized credit closure balance"
+            : "Payments can only be recorded for RECONCILED deliveries",
+          delivery.deliveryStatus === DELIVERY_STATUSES.COMPLETED
+            ? "DELIVERY_ALREADY_COMPLETED"
+            : "DELIVERY_NOT_RECONCILED"
         );
       }
 
@@ -731,15 +763,17 @@ export const submitDeliveryPayment = async ({
       const updatedDelivery = await Delivery.findOneAndUpdate(
         {
           _id: delivery._id,
-          deliveryStatus: DELIVERY_STATUSES.RECONCILED,
+          deliveryStatus: {
+            $in: [DELIVERY_STATUSES.RECONCILED, DELIVERY_STATUSES.COMPLETED],
+          },
           reconciliationStatus: RECONCILIATION_STATUSES.APPROVED,
           __v: delivery.__v,
           $expr: {
             $lte: [
               {
                 $add: [
-                  "$verifiedPaidPaise",
-                  "$pendingVerificationPaise",
+                  { $ifNull: ["$verifiedPaidPaise", 0] },
+                  { $ifNull: ["$pendingVerificationPaise", 0] },
                   payload.amountPaise,
                 ],
               },
@@ -855,7 +889,10 @@ export const submitDeliveryPayment = async ({
     });
   } catch (error) {
     if (uploadedEvidence?.publicId) {
-      await destroyPaymentEvidenceSafe(uploadedEvidence.publicId);
+      await destroyPaymentEvidenceSafe(uploadedEvidence.publicId, {
+        deliveryId: preDelivery._id,
+        reason: "PAYMENT_SUBMISSION_TX_FAILED",
+      });
     }
     if (error?.code === 11000 && error?.keyPattern?.submissionIdempotencyKey) {
       throw AppError.conflict(
@@ -883,6 +920,13 @@ const applyPaymentVerificationDecision = async ({
   }
 
   return runTransaction(async (session) => {
+    const actorDoc = await User.findById(actingUser._id).session(session);
+    if (!actorDoc || actorDoc.accountStatus !== ACCOUNT_STATUSES.ACTIVE) {
+      throw AppError.forbidden(
+        "Your administrator account is not active to process payment verification"
+      );
+    }
+
     const payment = await PaymentRecord.findById(paymentId).session(session);
     if (!payment) {
       throw AppError.notFound("Payment record not found", "PAYMENT_NOT_FOUND");

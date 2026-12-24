@@ -409,6 +409,7 @@ deliveryReconciliationSchema.pre("save", async function validateReconciliation()
 deliveryReconciliationSchema.index({ delivery: 1 }, { unique: true });
 deliveryReconciliationSchema.index({ deliveryReference: 1 });
 deliveryReconciliationSchema.index({ status: 1, updatedAt: -1 });
+deliveryReconciliationSchema.index({ status: 1, reviewedAt: -1 });
 deliveryReconciliationSchema.index({
   assignedDeliveryPersonnel: 1,
   status: 1,

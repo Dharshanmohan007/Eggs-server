@@ -216,24 +216,22 @@ const defaultCloudinaryAdapter = {
   },
 
   async destroyEvidence(publicId) {
-    if (!publicId) return;
-    try {
-      ensureCloudinaryConfigured();
-      await cloudinary.uploader.destroy(publicId, {
-        resource_type: "image",
-        type: "authenticated",
-        invalidate: true,
-      });
-    } catch (error) {
-      logger.warn(
-        { err: error, publicId },
-        "Failed to delete orphaned Cloudinary payment evidence"
-      );
+    if (!publicId) return { ok: true };
+    ensureCloudinaryConfigured();
+    const res = await cloudinary.uploader.destroy(publicId, {
+      resource_type: "image",
+      type: "authenticated",
+      invalidate: true,
+    });
+    if (res && res.result !== "ok" && res.result !== "not found") {
+      return { ok: false, result: res.result };
     }
+    return { ok: true, result: res?.result || "ok" };
   },
 };
 
 let activeAdapter = defaultCloudinaryAdapter;
+let orphanFailureObserver = null;
 
 export const setEvidenceStorageAdapter = (customAdapter) => {
   activeAdapter = customAdapter;
@@ -241,6 +239,11 @@ export const setEvidenceStorageAdapter = (customAdapter) => {
 
 export const resetEvidenceStorageAdapter = () => {
   activeAdapter = defaultCloudinaryAdapter;
+  orphanFailureObserver = null;
+};
+
+export const setOrphanCleanupFailureObserver = (observerFn) => {
+  orphanFailureObserver = typeof observerFn === "function" ? observerFn : null;
 };
 
 export const uploadValidatedPaymentEvidence = async ({
@@ -274,7 +277,44 @@ export const fetchAuthorizedPaymentEvidence = async (evidence) => {
   return activeAdapter.fetchEvidenceBuffer(evidence);
 };
 
-export const destroyPaymentEvidenceSafe = async (publicId) => {
-  if (!publicId) return;
-  await activeAdapter.destroyEvidence(publicId);
+export const destroyPaymentEvidenceSafe = async (publicId, context = {}) => {
+  if (!publicId) return { destroyed: true, orphanCleanupRequired: false };
+
+  try {
+    const result = await activeAdapter.destroyEvidence(publicId);
+    if (result && result.ok === false) {
+      const payload = {
+        storageProvider: "CLOUDINARY",
+        publicId,
+        deliveryId: context.deliveryId ? String(context.deliveryId) : null,
+        reason: context.reason || "TRANSACTION_ROLLBACK",
+        orphanCleanupRequired: true,
+        errorCode: "CLOUDINARY_DESTROY_NON_OK",
+        errorMessage: `Unexpected deletion result: ${String(result.result || "unknown")}`,
+      };
+      logger.warn(
+        payload,
+        "Payment evidence cleanup returned non-ok status; orphaned asset marked for cleanup"
+      );
+      orphanFailureObserver?.(payload);
+      return { destroyed: false, ...payload };
+    }
+    return { destroyed: true, orphanCleanupRequired: false };
+  } catch (error) {
+    const payload = {
+      storageProvider: "CLOUDINARY",
+      publicId,
+      deliveryId: context.deliveryId ? String(context.deliveryId) : null,
+      reason: context.reason || "TRANSACTION_ROLLBACK",
+      orphanCleanupRequired: true,
+      errorCode: error?.http_code || error?.code || "CLOUDINARY_DESTROY_ERROR",
+      errorMessage: error?.message || "Cloudinary destroy operation failed",
+    };
+    logger.warn(
+      payload,
+      "Failed to delete orphaned Cloudinary payment evidence; asset marked for cleanup"
+    );
+    orphanFailureObserver?.(payload);
+    return { destroyed: false, ...payload };
+  }
 };

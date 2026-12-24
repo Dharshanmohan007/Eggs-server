@@ -5,7 +5,10 @@ import {
   editShop,
   getShopDetail,
   getShops,
+  provisionShopkeeper,
   registerShop,
+  reissueShopkeeperActivationLink,
+  unlinkShopkeeper,
 } from "../controllers/shopController.js";
 import {
   authenticate,
@@ -20,7 +23,9 @@ import {
 import {
   createShopSchema,
   listShopsQuerySchema,
+  provisionShopkeeperSchema,
   shopIdParamSchema,
+  unlinkShopkeeperSchema,
   updateShopSchema,
   updateShopStatusSchema,
 } from "../validators/shopValidators.js";
@@ -43,6 +48,23 @@ router.patch(
   validateParams(shopIdParamSchema),
   validateBody(updateShopStatusSchema),
   changeShopStatus
+);
+router.post(
+  "/:id/shopkeeper",
+  validateParams(shopIdParamSchema),
+  validateBody(provisionShopkeeperSchema),
+  provisionShopkeeper
+);
+router.post(
+  "/:id/shopkeeper/reissue-activation",
+  validateParams(shopIdParamSchema),
+  reissueShopkeeperActivationLink
+);
+router.post(
+  "/:id/shopkeeper/unlink",
+  validateParams(shopIdParamSchema),
+  validateBody(unlinkShopkeeperSchema),
+  unlinkShopkeeper
 );
 
 export default router;

@@ -13,6 +13,8 @@ import {
   RECONCILIATION_STATUS_LIST,
   RESERVATION_STATUSES,
   RESERVATION_STATUS_LIST,
+  RETURN_STATUSES,
+  RETURN_STATUS_LIST,
 } from "../constants/delivery.js";
 import { INVENTORY_UNIT_LIST } from "../constants/inventory.js";
 
@@ -486,6 +488,101 @@ const deliverySchema = new mongoose.Schema(
         message: "Outstanding balance must be null or a non-negative integer",
       },
     },
+    returnStatus: {
+      type: String,
+      enum: RETURN_STATUS_LIST,
+      required: true,
+      default: RETURN_STATUSES.NOT_APPLICABLE,
+    },
+    warehouseReturn: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WarehouseReturn",
+      default: null,
+    },
+    returnSubmittedAt: {
+      type: Date,
+      default: null,
+    },
+    returnConfirmedAt: {
+      type: Date,
+      default: null,
+    },
+    returnConfirmedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    reconciledDamageWriteOffRecordedAt: {
+      type: Date,
+      default: null,
+    },
+    completedAt: {
+      type: Date,
+      default: null,
+    },
+    closedAt: {
+      type: Date,
+      default: null,
+    },
+    closedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    closureNotes: {
+      type: String,
+      trim: true,
+      maxlength: 1000,
+      default: "",
+    },
+    closureIdempotencyKey: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: null,
+    },
+    creditClosure: {
+      type: new mongoose.Schema(
+        {
+          authorized: { type: Boolean, required: true, default: false },
+          reason: { type: String, trim: true, maxlength: 500, default: "" },
+          authorizedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            default: null,
+          },
+          authorizedAt: { type: Date, default: null },
+          outstandingBalanceAtClosurePaise: {
+            type: Number,
+            default: null,
+            validate: {
+              validator: (v) =>
+                v === null || (Number.isSafeInteger(v) && v >= 0),
+              message:
+                "Credit closure outstanding balance must be null or a non-negative integer",
+            },
+          },
+        },
+        { _id: false }
+      ),
+      default: null,
+    },
+    legacyUnpricedClosure: {
+      type: new mongoose.Schema(
+        {
+          authorized: { type: Boolean, required: true, default: false },
+          reason: { type: String, trim: true, maxlength: 500, default: "" },
+          authorizedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            default: null,
+          },
+          authorizedAt: { type: Date, default: null },
+        },
+        { _id: false }
+      ),
+      default: null,
+    },
     rejectedAt: {
       type: Date,
       default: null,
@@ -575,6 +672,18 @@ deliverySchema.index({
   createdAt: -1,
 });
 deliverySchema.index({ assignmentStatus: 1, assignmentExpiresAt: 1 });
+deliverySchema.index({ returnStatus: 1, updatedAt: -1 });
+deliverySchema.index({
+  assignedDeliveryPersonnel: 1,
+  deliveryStatus: 1,
+  completedAt: -1,
+});
+deliverySchema.index({ deliveryStatus: 1, completedAt: -1 });
+deliverySchema.index({ returnStatus: 1, returnConfirmedAt: -1 });
+deliverySchema.index({ dispatchedAt: -1 });
+deliverySchema.index({ reconciledAt: -1 });
+deliverySchema.index({ paymentStatus: 1, reconciledAt: -1 });
+deliverySchema.index({ "creditClosure.authorized": 1, completedAt: -1 });
 deliverySchema.index({ createdAt: -1 });
 
 const Delivery =

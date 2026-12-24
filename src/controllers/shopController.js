@@ -2,6 +2,9 @@ import {
   createShop,
   getShopById,
   listShops,
+  provisionShopkeeperForShop,
+  reissueShopkeeperActivation,
+  unlinkShopkeeperFromShop,
   updateShop,
   updateShopStatus,
 } from "../services/shopService.js";
@@ -70,5 +73,50 @@ export const changeShopStatus = asyncHandler(async (req, res) => {
       shop.status === "ACTIVE" ? "activated" : "deactivated"
     } successfully`,
     data: { shop },
+  });
+});
+
+export const provisionShopkeeper = asyncHandler(async (req, res) => {
+  const result = await provisionShopkeeperForShop({
+    shopId: req.params.id,
+    payload: req.body,
+    actingUser: req.user,
+    ipAddress: req.ip || null,
+  });
+
+  return sendCreated(res, {
+    message:
+      "Shopkeeper account provisioned and linked. Copy the one-time activation link below.",
+    data: result,
+  });
+});
+
+export const reissueShopkeeperActivationLink = asyncHandler(
+  async (req, res) => {
+    const result = await reissueShopkeeperActivation({
+      shopId: req.params.id,
+      actingUser: req.user,
+      ipAddress: req.ip || null,
+    });
+
+    return sendSuccess(res, {
+      message:
+        "Fresh one-time shopkeeper activation link generated. Any previous link is now invalid.",
+      data: result,
+    });
+  }
+);
+
+export const unlinkShopkeeper = asyncHandler(async (req, res) => {
+  const result = await unlinkShopkeeperFromShop({
+    shopId: req.params.id,
+    reason: req.body.reason,
+    actingUser: req.user,
+    ipAddress: req.ip || null,
+  });
+
+  return sendSuccess(res, {
+    message: "Shopkeeper account unlinked and sessions revoked successfully.",
+    data: result,
   });
 });

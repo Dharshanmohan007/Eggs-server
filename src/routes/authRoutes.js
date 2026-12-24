@@ -1,8 +1,7 @@
 import { Router } from "express";
-import { ROLES } from "../constants/auth.js";
 import {
+  activateAccount,
   changePassword,
-  createInvitation,
   forgotPassword,
   getCsrfToken,
   getMe,
@@ -11,13 +10,8 @@ import {
   refresh,
   resetPassword,
   signupAdmin,
-  signupDelivery,
 } from "../controllers/authController.js";
-import {
-  authenticate,
-  authorizeRoles,
-  requirePasswordUpdated,
-} from "../middleware/authMiddleware.js";
+import { authenticate } from "../middleware/authMiddleware.js";
 import {
   loginRateLimiter,
   passwordResetRateLimiter,
@@ -25,10 +19,9 @@ import {
 } from "../middleware/rateLimiter.js";
 import { validateBody } from "../middleware/validate.js";
 import {
-  adminSignupSchema,
+  activateAccountSchema,
+  adminRegisterSchema,
   changePasswordSchema,
-  createAdminInvitationSchema,
-  deliverySignupSchema,
   forgotPasswordSchema,
   loginSchema,
   resetPasswordSchema,
@@ -39,24 +32,10 @@ const router = Router();
 router.get("/csrf", getCsrfToken);
 router.post("/login", loginRateLimiter, validateBody(loginSchema), login);
 router.post(
-  "/signup/delivery",
-  signupRateLimiter,
-  validateBody(deliverySignupSchema),
-  signupDelivery
-);
-router.post(
   "/signup/admin",
   signupRateLimiter,
-  validateBody(adminSignupSchema),
+  validateBody(adminRegisterSchema),
   signupAdmin
-);
-router.post(
-  "/invitations/admin",
-  authenticate,
-  requirePasswordUpdated,
-  authorizeRoles(ROLES.SUPER_ADMIN),
-  validateBody(createAdminInvitationSchema),
-  createInvitation
 );
 router.post("/refresh", refresh);
 router.post("/logout", logout);
@@ -78,6 +57,12 @@ router.post(
   passwordResetRateLimiter,
   validateBody(resetPasswordSchema),
   resetPassword
+);
+router.post(
+  "/activate-account",
+  passwordResetRateLimiter,
+  validateBody(activateAccountSchema),
+  activateAccount
 );
 
 export default router;

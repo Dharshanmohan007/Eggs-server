@@ -4,6 +4,7 @@ import {
   INVENTORY_MOVEMENT_TYPES,
   INVENTORY_UNIT_LIST,
   REASON_CATEGORIES,
+  WRITE_OFF_MOVEMENT_TYPES,
 } from "../constants/inventory.js";
 
 const packagingSnapshotSchema = new mongoose.Schema(
@@ -62,8 +63,17 @@ const inventoryMovementSchema = new mongoose.Schema(
       type: Number,
       required: true,
       validate: {
-        validator: (val) => Number.isInteger(val) && val !== 0,
-        message: "Base quantity delta must be a non-zero integer",
+        validator: (val) => Number.isInteger(val),
+        message: "Base quantity delta must be an integer",
+      },
+    },
+    affectedBaseEggs: {
+      type: Number,
+      default: null,
+      validate: {
+        validator: (val) =>
+          val === null || (Number.isInteger(val) && val >= 1),
+        message: "Affected base eggs must be null or a positive integer",
       },
     },
     previousBaseQuantity: {
@@ -137,9 +147,53 @@ const inventoryMovementSchema = new mongoose.Schema(
   }
 );
 
+inventoryMovementSchema.pre("validate", async function validateLedgerBalanceRule() {
+  const isWriteOff = WRITE_OFF_MOVEMENT_TYPES.includes(this.movementType);
+
+  if (isWriteOff) {
+    if (this.adjustmentDirection !== ADJUSTMENT_DIRECTIONS.NONE) {
+      throw new Error(
+        "Write-off ledger movements must use adjustmentDirection NONE"
+      );
+    }
+    if (this.baseQuantityDelta !== 0) {
+      throw new Error(
+        "Zero-balance write-off movements must record baseQuantityDelta === 0"
+      );
+    }
+    if (this.previousBaseQuantity !== this.newBaseQuantity) {
+      throw new Error(
+        "Write-off movements must not modify sellable or total inventory balances"
+      );
+    }
+    if (!Number.isInteger(this.affectedBaseEggs) || this.affectedBaseEggs < 1) {
+      throw new Error(
+        "Write-off movements must record positive affectedBaseEggs"
+      );
+    }
+    return;
+  }
+
+  if (
+    ![ADJUSTMENT_DIRECTIONS.INCREASE, ADJUSTMENT_DIRECTIONS.DECREASE].includes(
+      this.adjustmentDirection
+    )
+  ) {
+    throw new Error(
+      "Stock-changing movements must use adjustmentDirection INCREASE or DECREASE"
+    );
+  }
+
+  if (!Number.isInteger(this.baseQuantityDelta) || this.baseQuantityDelta === 0) {
+    throw new Error("Base quantity delta must be a non-zero integer");
+  }
+});
+
+inventoryMovementSchema.index({ createdAt: -1 });
 inventoryMovementSchema.index({ inventoryItem: 1, createdAt: -1 });
 inventoryMovementSchema.index({ movementType: 1, createdAt: -1 });
 inventoryMovementSchema.index({ performedBy: 1, createdAt: -1 });
+inventoryMovementSchema.index({ referenceType: 1, referenceId: 1, movementType: 1 });
 inventoryMovementSchema.index(
   { inventoryItem: 1, idempotencyKey: 1 },
   {

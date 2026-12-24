@@ -139,7 +139,13 @@ const shopSchema = new mongoose.Schema(
 shopSchema.index({ phone: 1 }, { unique: true });
 shopSchema.index({ status: 1, city: 1, area: 1 });
 shopSchema.index({ shopName: 1 });
-shopSchema.index({ ownerUser: 1 }, { sparse: true });
+shopSchema.index(
+  { ownerUser: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { ownerUser: { $type: "objectId" } },
+  }
+);
 
 const Shop = mongoose.model("Shop", shopSchema);
 

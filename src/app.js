@@ -24,7 +24,7 @@ export const createApp = () => {
         return callback(null, false);
       },
       credentials: true,
-      exposedHeaders: ["X-CSRF-Token"],
+      exposedHeaders: ["X-CSRF-Token", "Content-Disposition"],
     })
   );
 
