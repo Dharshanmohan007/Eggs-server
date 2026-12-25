@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { ADMIN_ROLES } from "../constants/auth.js";
+import { getItemPriceHistoryController } from "../controllers/catalogController.js";
 import {
   addInventoryStock,
   adjustInventoryStock,
@@ -19,6 +20,7 @@ import {
   validateParams,
   validateQuery,
 } from "../middleware/validate.js";
+import { listPriceHistoryQuerySchema } from "../validators/catalogValidators.js";
 import {
   adjustStockSchema,
   createInventoryItemSchema,
@@ -59,6 +61,12 @@ router.get(
   validateParams(inventoryIdParamSchema),
   validateQuery(listMovementsQuerySchema),
   getInventoryMovements
+);
+router.get(
+  "/:id/price-history",
+  validateParams(inventoryIdParamSchema),
+  validateQuery(listPriceHistoryQuerySchema),
+  getItemPriceHistoryController
 );
 
 export default router;

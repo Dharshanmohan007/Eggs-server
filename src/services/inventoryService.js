@@ -8,14 +8,17 @@ import {
 } from "../constants/inventory.js";
 import InventoryItem from "../models/InventoryItem.js";
 import InventoryMovement from "../models/InventoryMovement.js";
+import ProductCategory from "../models/ProductCategory.js";
 import AppError from "../utils/AppError.js";
 import { escapeRegex } from "../utils/duration.js";
 import {
   buildPackEquivalents,
   convertToBaseEggs,
+  getConversionFactor,
 } from "../utils/inventoryConversions.js";
 import { recordAuditLog } from "./auditService.js";
 import { notifyActiveAdmins } from "./notificationService.js";
+import { recordPriceHistoryTransition } from "./priceHistoryHelper.js";
 
 export const serializeInventoryItem = (item) => {
   const plain = typeof item.toObject === "function" ? item.toObject() : item;
@@ -35,6 +38,26 @@ export const serializeInventoryItem = (item) => {
     minimumStockConfig: plain.minimumStockConfig,
     pricePerEggPaise: plain.pricePerEggPaise ?? null,
     priceUpdatedAt: plain.priceUpdatedAt ?? null,
+    category: plain.category?._id
+      ? {
+          id: plain.category._id.toString(),
+          name: plain.category.name,
+          eggTypeKey: plain.category.eggTypeKey,
+          isActive: Boolean(plain.category.isActive),
+        }
+      : plain.category?.toString?.() || null,
+    sku: plain.sku ?? null,
+    catalogDescription: plain.catalogDescription ?? "",
+    catalogVisible:
+      plain.catalogVisible === undefined ? true : Boolean(plain.catalogVisible),
+    allowedOrderUnits:
+      Array.isArray(plain.allowedOrderUnits) && plain.allowedOrderUnits.length
+        ? plain.allowedOrderUnits
+        : Object.values(INVENTORY_UNITS),
+    minOrderQuantity: plain.minOrderQuantity ?? 1,
+    minOrderUnit: plain.minOrderUnit ?? INVENTORY_UNITS.INDIVIDUAL_EGGS,
+    maxOrderBaseEggs: plain.maxOrderBaseEggs ?? null,
+    displayOrder: plain.displayOrder ?? 0,
     isLowStock,
     equivalents: {
       total: buildPackEquivalents(plain.totalBaseEggs, plain.packagingConfig),
@@ -259,6 +282,22 @@ export const createInventoryProduct = async ({
       );
     }
 
+    if (
+      createdItem.pricePerEggPaise !== null &&
+      createdItem.pricePerEggPaise !== undefined
+    ) {
+      await recordPriceHistoryTransition({
+        inventoryItemId: createdItem._id,
+        shopId: null,
+        previousPricePerEggPaise: null,
+        newPricePerEggPaise: createdItem.pricePerEggPaise,
+        changeReason: "Initial catalog price on product creation",
+        changedBy: actingUser._id,
+        effectiveFrom: createdItem.priceUpdatedAt || new Date(),
+        session,
+      });
+    }
+
     await recordAuditLog({
       userId: actingUser._id,
       action: "INVENTORY_PRODUCT_CREATED",
@@ -309,103 +348,216 @@ export const updateInventoryMetadata = async ({
   actingUser,
   ipAddress = null,
 }) => {
-  const item = await InventoryItem.findById(itemId);
-  if (!item) {
-    throw AppError.notFound(
-      "Inventory product not found",
-      "INVENTORY_ITEM_NOT_FOUND"
-    );
-  }
+  try {
+    return await runTransaction(async (session) => {
+      const item = await InventoryItem.findById(itemId).session(session);
+      if (!item) {
+        throw AppError.notFound(
+          "Inventory product not found",
+          "INVENTORY_ITEM_NOT_FOUND"
+        );
+      }
 
-  if (payload.itemName) {
-    const nextNormalized = payload.itemName.trim().toLowerCase();
-    const duplicate = await InventoryItem.findOne({
-      normalizedName: nextNormalized,
-      _id: { $ne: item._id },
-    })
-      .select("_id")
-      .lean();
+      if (payload.itemName) {
+        const nextNormalized = payload.itemName.trim().toLowerCase();
+        const duplicate = await InventoryItem.findOne({
+          normalizedName: nextNormalized,
+          _id: { $ne: item._id },
+        })
+          .session(session)
+          .select("_id")
+          .lean();
 
-    if (duplicate) {
+        if (duplicate) {
+          throw AppError.conflict(
+            "Another inventory product already uses this name",
+            "DUPLICATE_INVENTORY_ITEM",
+            [{ field: "itemName", message: "Product name must be unique" }]
+          );
+        }
+        item.itemName = payload.itemName;
+        item.normalizedName = nextNormalized;
+      }
+
+      if (payload.category !== undefined) {
+        if (payload.category !== null) {
+          const categoryExists = await ProductCategory.exists({
+            _id: payload.category,
+          }).session(session);
+          if (!categoryExists) {
+            throw AppError.notFound(
+              "Referenced product category was not found",
+              "CATEGORY_NOT_FOUND"
+            );
+          }
+        }
+        item.category = payload.category;
+      }
+
+      if (payload.sku !== undefined) {
+        if (payload.sku !== null) {
+          const duplicateSku = await InventoryItem.findOne({
+            sku: payload.sku,
+            _id: { $ne: item._id },
+          })
+            .session(session)
+            .select("_id")
+            .lean();
+          if (duplicateSku) {
+            throw AppError.conflict(
+              "Another inventory product already uses this SKU",
+              "DUPLICATE_SKU",
+              [{ field: "sku", message: "SKU must be unique" }]
+            );
+          }
+        }
+        item.sku = payload.sku;
+      }
+
+      if (payload.eggType !== undefined) item.eggType = payload.eggType;
+      if (payload.grade !== undefined) item.grade = payload.grade;
+      if (payload.isActive !== undefined) item.isActive = payload.isActive;
+      if (payload.notes !== undefined) item.notes = payload.notes;
+      if (payload.catalogDescription !== undefined) {
+        item.catalogDescription = payload.catalogDescription;
+      }
+      if (payload.catalogVisible !== undefined) {
+        item.catalogVisible = payload.catalogVisible;
+      }
+      if (payload.allowedOrderUnits !== undefined) {
+        item.allowedOrderUnits = payload.allowedOrderUnits;
+      }
+      if (payload.minOrderQuantity !== undefined) {
+        item.minOrderQuantity = payload.minOrderQuantity;
+      }
+      if (payload.minOrderUnit !== undefined) {
+        item.minOrderUnit = payload.minOrderUnit;
+      }
+      if (payload.maxOrderBaseEggs !== undefined) {
+        item.maxOrderBaseEggs = payload.maxOrderBaseEggs;
+      }
+      if (payload.displayOrder !== undefined) {
+        item.displayOrder = payload.displayOrder;
+      }
+
+      const nextPackaging = payload.packagingConfig || item.packagingConfig;
+      if (payload.packagingConfig) {
+        // Only applies to future transactions; existing total/available/reserved eggs and movement snapshots stay intact.
+        item.packagingConfig = payload.packagingConfig;
+      }
+
+      if (!item.allowedOrderUnits.includes(item.minOrderUnit)) {
+        throw AppError.badRequest(
+          "Minimum order unit must be included in allowedOrderUnits",
+          "INVALID_ORDER_UNIT_CONFIG"
+        );
+      }
+
+      const { baseEggs: minOrderBaseEggs } = convertToBaseEggs(
+        item.minOrderQuantity,
+        item.minOrderUnit,
+        nextPackaging
+      );
+      if (
+        item.maxOrderBaseEggs !== null &&
+        item.maxOrderBaseEggs < minOrderBaseEggs
+      ) {
+        throw AppError.badRequest(
+          "Maximum order base eggs cannot be less than minimum order quantity in base eggs",
+          "INVALID_ORDER_QUANTITY_BOUNDS"
+        );
+      }
+
+      if (
+        payload.minimumStockInputQuantity !== undefined &&
+        payload.minimumStockInputUnit !== undefined
+      ) {
+        const { baseEggs } = convertToBaseEggs(
+          payload.minimumStockInputQuantity,
+          payload.minimumStockInputUnit,
+          nextPackaging
+        );
+        item.minimumStockBaseEggs = baseEggs;
+        item.minimumStockConfig = {
+          inputQuantity: payload.minimumStockInputQuantity,
+          inputUnit: payload.minimumStockInputUnit,
+        };
+      }
+
+      const now = new Date();
+      const previousPrice = item.pricePerEggPaise ?? null;
+      const priceChanged =
+        payload.pricePerEggPaise !== undefined &&
+        payload.pricePerEggPaise !== previousPrice;
+
+      if (priceChanged) {
+        item.pricePerEggPaise = payload.pricePerEggPaise;
+        item.priceUpdatedAt = now;
+        item.priceUpdatedBy = actingUser._id;
+      }
+
+      item.lastUpdatedBy = actingUser._id;
+      await item.save({ session });
+
+      if (priceChanged) {
+        const reason =
+          (payload.priceChangeReason || "").trim() ||
+          "Catalog price updated via inventory configuration";
+        await recordPriceHistoryTransition({
+          inventoryItemId: item._id,
+          shopId: null,
+          previousPricePerEggPaise: previousPrice,
+          newPricePerEggPaise: item.pricePerEggPaise,
+          changeReason: reason,
+          changedBy: actingUser._id,
+          effectiveFrom: now,
+          session,
+        });
+      }
+
+      await recordAuditLog({
+        userId: actingUser._id,
+        action: "INVENTORY_METADATA_UPDATED",
+        module: "INVENTORY",
+        entityType: "InventoryItem",
+        entityId: item._id,
+        description: `Updated configuration for "${item.itemName}"`,
+        metadata: { updatedFields: Object.keys(payload) },
+        ipAddress,
+        session,
+        throwOnError: true,
+      });
+
+      if (priceChanged) {
+        await recordAuditLog({
+          userId: actingUser._id,
+          action: "INVENTORY_PRICE_UPDATED",
+          module: "INVENTORY",
+          entityType: "InventoryItem",
+          entityId: item._id,
+          description: `Updated catalog price per egg for "${item.itemName}" from ${previousPrice ?? "UNSET"} to ${item.pricePerEggPaise ?? "UNSET"} paise`,
+          metadata: {
+            previousPricePerEggPaise: previousPrice,
+            newPricePerEggPaise: item.pricePerEggPaise,
+          },
+          ipAddress,
+          session,
+          throwOnError: true,
+        });
+      }
+
+      return serializeInventoryItem(item);
+    });
+  } catch (error) {
+    if (error?.code === 11000 && error?.keyPattern?.sku) {
       throw AppError.conflict(
-        "Another inventory product already uses this name",
-        "DUPLICATE_INVENTORY_ITEM",
-        [{ field: "itemName", message: "Product name must be unique" }]
+        "Another inventory product already uses this SKU",
+        "DUPLICATE_SKU",
+        [{ field: "sku", message: "SKU must be unique" }]
       );
     }
-    item.itemName = payload.itemName;
-    item.normalizedName = nextNormalized;
+    throw error;
   }
-
-  if (payload.eggType !== undefined) item.eggType = payload.eggType;
-  if (payload.grade !== undefined) item.grade = payload.grade;
-  if (payload.isActive !== undefined) item.isActive = payload.isActive;
-  if (payload.notes !== undefined) item.notes = payload.notes;
-
-  const nextPackaging = payload.packagingConfig || item.packagingConfig;
-  if (payload.packagingConfig) {
-    // Only applies to future transactions; existing total/available/reserved eggs and movement snapshots stay intact.
-    item.packagingConfig = payload.packagingConfig;
-  }
-
-  if (
-    payload.minimumStockInputQuantity !== undefined &&
-    payload.minimumStockInputUnit !== undefined
-  ) {
-    const { baseEggs } = convertToBaseEggs(
-      payload.minimumStockInputQuantity,
-      payload.minimumStockInputUnit,
-      nextPackaging
-    );
-    item.minimumStockBaseEggs = baseEggs;
-    item.minimumStockConfig = {
-      inputQuantity: payload.minimumStockInputQuantity,
-      inputUnit: payload.minimumStockInputUnit,
-    };
-  }
-
-  const previousPrice = item.pricePerEggPaise ?? null;
-  const priceChanged =
-    payload.pricePerEggPaise !== undefined &&
-    payload.pricePerEggPaise !== previousPrice;
-
-  if (priceChanged) {
-    item.pricePerEggPaise = payload.pricePerEggPaise;
-    item.priceUpdatedAt = new Date();
-    item.priceUpdatedBy = actingUser._id;
-  }
-
-  item.lastUpdatedBy = actingUser._id;
-  await item.save();
-
-  await recordAuditLog({
-    userId: actingUser._id,
-    action: "INVENTORY_METADATA_UPDATED",
-    module: "INVENTORY",
-    entityType: "InventoryItem",
-    entityId: item._id,
-    description: `Updated configuration for "${item.itemName}"`,
-    metadata: { updatedFields: Object.keys(payload) },
-    ipAddress,
-  });
-
-  if (priceChanged) {
-    await recordAuditLog({
-      userId: actingUser._id,
-      action: "INVENTORY_PRICE_UPDATED",
-      module: "INVENTORY",
-      entityType: "InventoryItem",
-      entityId: item._id,
-      description: `Updated catalog price per egg for "${item.itemName}" from ${previousPrice ?? "UNSET"} to ${item.pricePerEggPaise ?? "UNSET"} paise`,
-      metadata: {
-        previousPricePerEggPaise: previousPrice,
-        newPricePerEggPaise: item.pricePerEggPaise,
-      },
-      ipAddress,
-    });
-  }
-
-  return serializeInventoryItem(item);
 };
 
 export const applyStockMutation = async ({
@@ -1480,4 +1632,303 @@ export const recordReconciledDamageWriteOffs = async ({
   }
 
   return createdMovements;
+};
+
+const ORDER_RELEASE_MOVEMENT_TYPES = Object.freeze([
+  INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE,
+  INVENTORY_MOVEMENT_TYPES.ORDER_REJECTION_RELEASE,
+  INVENTORY_MOVEMENT_TYPES.ORDER_EXPIRY_RELEASE,
+]);
+
+/**
+ * Atomically reserves inventory for a submitted shop order inside a MongoDB transaction.
+ * Sorts items deterministically by inventoryItemId to reduce write conflicts and never
+ * leaks exact warehouse stock counts in error messages.
+ */
+export const reserveStockForOrder = async ({
+  orderItems,
+  orderId,
+  orderReference,
+  actingUserId,
+  session,
+}) => {
+  const sortedItems = [...orderItems].sort((a, b) =>
+    a.inventoryItemId.toString().localeCompare(b.inventoryItemId.toString())
+  );
+
+  for (const line of sortedItems) {
+    const item = await InventoryItem.findById(line.inventoryItemId).session(
+      session
+    );
+
+    if (!item) {
+      throw AppError.notFound(
+        "Referenced catalog product was not found",
+        "PRODUCT_NOT_FOUND"
+      );
+    }
+
+    if (!item.isActive || item.catalogVisible === false) {
+      throw AppError.badRequest(
+        `Product "${item.itemName}" is currently unavailable for ordering`,
+        "PRODUCT_UNAVAILABLE"
+      );
+    }
+
+    const conversion = convertToBaseEggs(
+      line.requestedQuantity,
+      line.requestedUnit,
+      item.packagingConfig
+    );
+    const neededEggs = conversion.baseEggs;
+    const conversionFactorUsed = conversion.conversionFactor;
+
+    if (neededEggs !== line.baseEggs) {
+      throw AppError.conflict(
+        `Packaging conversion changed for "${item.itemName}". Please refresh your cart and retry.`,
+        "CART_NEEDS_REFRESH"
+      );
+    }
+
+    const previousAvailable = item.availableBaseEggs;
+    if (previousAvailable < neededEggs) {
+      throw AppError.badRequest(
+        `Requested quantity for "${item.itemName}" exceeds currently orderable stock. Please refresh your cart.`,
+        "INSUFFICIENT_STOCK"
+      );
+    }
+
+    const updatedItem = await InventoryItem.findOneAndUpdate(
+      {
+        _id: item._id,
+        isActive: true,
+        __v: item.__v,
+        availableBaseEggs: { $gte: neededEggs },
+      },
+      {
+        $inc: {
+          availableBaseEggs: -neededEggs,
+          reservedBaseEggs: neededEggs,
+          __v: 1,
+        },
+        $set: {
+          lastUpdatedBy: actingUserId,
+          lastMovementAt: new Date(),
+        },
+      },
+      { session, returnDocument: "after" }
+    );
+
+    if (!updatedItem) {
+      throw AppError.conflict(
+        `Availability for "${item.itemName}" changed concurrently. Please retry checkout.`,
+        "CONCURRENT_STOCK_MODIFICATION"
+      );
+    }
+
+    if (
+      updatedItem.availableBaseEggs + updatedItem.reservedBaseEggs !==
+      updatedItem.totalBaseEggs
+    ) {
+      throw AppError.conflict(
+        `Inventory accounting invariant violated for "${item.itemName}"`,
+        "INVENTORY_INVARIANT_VIOLATION"
+      );
+    }
+
+    const operationKey = `order:${orderId.toString()}:${INVENTORY_MOVEMENT_TYPES.ORDER_RESERVATION}:${updatedItem._id.toString()}`;
+    const existingMovement = await InventoryMovement.findOne({ operationKey })
+      .session(session)
+      .select("_id")
+      .lean();
+
+    if (existingMovement) {
+      throw AppError.conflict(
+        `Duplicate order reservation prevented for "${updatedItem.itemName}"`,
+        "DUPLICATE_INVENTORY_MOVEMENT"
+      );
+    }
+
+    await InventoryMovement.create(
+      [
+        {
+          inventoryItem: updatedItem._id,
+          movementType: INVENTORY_MOVEMENT_TYPES.ORDER_RESERVATION,
+          adjustmentDirection: ADJUSTMENT_DIRECTIONS.DECREASE,
+          enteredQuantity: line.requestedQuantity,
+          enteredUnit: line.requestedUnit,
+          conversionFactorUsed,
+          packagingSnapshot: {
+            eggsPerTray: updatedItem.packagingConfig.eggsPerTray,
+            traysPerBox: updatedItem.packagingConfig.traysPerBox,
+            traysPerRack: updatedItem.packagingConfig.traysPerRack,
+          },
+          baseQuantityDelta: -neededEggs,
+          previousBaseQuantity: previousAvailable,
+          newBaseQuantity: updatedItem.availableBaseEggs,
+          reasonCategory: REASON_CATEGORIES.OTHER,
+          reason: `Reserved for shop order ${orderReference}`,
+          referenceType: "ORDER",
+          referenceId: orderId,
+          orderReference,
+          itemSnapshot: {
+            itemName: line.itemName,
+            eggType: line.eggType,
+            grade: line.grade ?? "",
+          },
+          operationKey,
+          performedBy: actingUserId,
+        },
+      ],
+      { session }
+    );
+
+    await maybeNotifyLowStock({
+      item: updatedItem,
+      previousAvailable,
+      session,
+    });
+  }
+};
+
+/**
+ * Atomically releases reserved inventory for an order (cancellation, admin rejection,
+ * or 24-hour expiry) inside a MongoDB transaction. Guards against double-release via
+ * atomic version/reserved checks and persistent unique operationKey + release check.
+ */
+export const releaseStockForOrder = async ({
+  orderItems,
+  orderId,
+  orderReference,
+  movementType,
+  reason,
+  actingUserId,
+  session,
+}) => {
+  if (!ORDER_RELEASE_MOVEMENT_TYPES.includes(movementType)) {
+    throw AppError.badRequest(
+      `Unsupported order release movement type: ${movementType}`,
+      "INVALID_MOVEMENT_TYPE"
+    );
+  }
+
+  const sortedItems = [...orderItems].sort((a, b) =>
+    a.inventoryItem.toString().localeCompare(b.inventoryItem.toString())
+  );
+
+  for (const item of sortedItems) {
+    const neededEggs = item.baseEggs;
+    const inventoryDoc = await InventoryItem.findById(item.inventoryItem).session(
+      session
+    );
+
+    if (!inventoryDoc) {
+      throw AppError.notFound(
+        `Inventory item for order item "${item.itemName}" was not found`,
+        "INVENTORY_ITEM_NOT_FOUND"
+      );
+    }
+
+    const existingRelease = await InventoryMovement.findOne({
+      referenceType: "ORDER",
+      referenceId: orderId,
+      inventoryItem: inventoryDoc._id,
+      movementType: { $in: ORDER_RELEASE_MOVEMENT_TYPES },
+    })
+      .session(session)
+      .select("_id")
+      .lean();
+
+    if (existingRelease) {
+      throw AppError.conflict(
+        `Duplicate order release prevented for "${inventoryDoc.itemName}"`,
+        "DUPLICATE_INVENTORY_MOVEMENT"
+      );
+    }
+
+    if (inventoryDoc.reservedBaseEggs < neededEggs) {
+      throw AppError.conflict(
+        `Reserved stock invariant mismatch for "${inventoryDoc.itemName}": reserved ${inventoryDoc.reservedBaseEggs} eggs, attempted to release ${neededEggs} eggs`,
+        "RESERVATION_INVARIANT_MISMATCH"
+      );
+    }
+
+    const previousAvailable = inventoryDoc.availableBaseEggs;
+    const updatedItem = await InventoryItem.findOneAndUpdate(
+      {
+        _id: inventoryDoc._id,
+        __v: inventoryDoc.__v,
+        reservedBaseEggs: { $gte: neededEggs },
+      },
+      {
+        $inc: {
+          availableBaseEggs: neededEggs,
+          reservedBaseEggs: -neededEggs,
+          __v: 1,
+        },
+        $set: {
+          lastUpdatedBy: actingUserId,
+          lastMovementAt: new Date(),
+        },
+      },
+      { session, returnDocument: "after" }
+    );
+
+    if (!updatedItem) {
+      throw AppError.conflict(
+        `Reserved stock for "${inventoryDoc.itemName}" changed concurrently. Please retry.`,
+        "CONCURRENT_STOCK_MODIFICATION"
+      );
+    }
+
+    if (
+      updatedItem.availableBaseEggs + updatedItem.reservedBaseEggs !==
+      updatedItem.totalBaseEggs
+    ) {
+      throw AppError.conflict(
+        `Inventory accounting invariant violated for "${updatedItem.itemName}"`,
+        "INVENTORY_INVARIANT_VIOLATION"
+      );
+    }
+
+    const conversionFactorUsed = getConversionFactor(
+      item.packagingSnapshot,
+      item.requestedUnit
+    );
+    const operationKey = `order:${orderId.toString()}:${movementType}:${updatedItem._id.toString()}`;
+
+    await InventoryMovement.create(
+      [
+        {
+          inventoryItem: updatedItem._id,
+          movementType,
+          adjustmentDirection: ADJUSTMENT_DIRECTIONS.INCREASE,
+          enteredQuantity: item.requestedQuantity,
+          enteredUnit: item.requestedUnit,
+          conversionFactorUsed,
+          packagingSnapshot: {
+            eggsPerTray: item.packagingSnapshot.eggsPerTray,
+            traysPerBox: item.packagingSnapshot.traysPerBox,
+            traysPerRack: item.packagingSnapshot.traysPerRack,
+          },
+          baseQuantityDelta: neededEggs,
+          previousBaseQuantity: previousAvailable,
+          newBaseQuantity: updatedItem.availableBaseEggs,
+          reasonCategory: REASON_CATEGORIES.OTHER,
+          reason: reason || `Released reservation for shop order ${orderReference}`,
+          referenceType: "ORDER",
+          referenceId: orderId,
+          orderReference,
+          itemSnapshot: {
+            itemName: item.itemName,
+            eggType: item.eggType,
+            grade: item.grade ?? "",
+          },
+          operationKey,
+          performedBy: actingUserId,
+        },
+      ],
+      { session }
+    );
+  }
 };

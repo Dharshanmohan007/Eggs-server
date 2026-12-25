@@ -113,6 +113,12 @@ const inventoryMovementSchema = new mongoose.Schema(
       maxlength: 40,
       default: null,
     },
+    orderReference: {
+      type: String,
+      trim: true,
+      maxlength: 40,
+      default: null,
+    },
     itemSnapshot: {
       type: new mongoose.Schema(
         {

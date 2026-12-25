@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SKU_REGEX } from "../constants/catalog.js";
 import {
   ADJUSTMENT_DIRECTIONS,
   INVENTORY_MOVEMENT_TYPES,
@@ -140,6 +141,40 @@ export const updateInventoryMetadataSchema = z
     ).optional(),
     minimumStockInputUnit: z.enum(INVENTORY_UNIT_LIST).optional(),
     pricePerEggPaise: optionalPricePerEggPaiseSchema,
+    priceChangeReason: optionalText(500),
+    category: z.union([z.string().regex(objectIdRegex, "Invalid category ID"), z.null()]).optional(),
+    sku: z
+      .union([z.string(), z.null()])
+      .optional()
+      .transform((val) => {
+        if (val === undefined) return undefined;
+        if (val === null) return null;
+        const trimmed = val.trim().toUpperCase();
+        return trimmed === "" ? null : trimmed;
+      })
+      .refine((val) => val === undefined || val === null || SKU_REGEX.test(val), {
+        message:
+          "SKU must be 2–40 characters of uppercase letters, digits, hyphens, or underscores",
+      }),
+    catalogDescription: z.string().trim().max(500).optional(),
+    catalogVisible: z.boolean().optional(),
+    allowedOrderUnits: z
+      .array(z.enum(INVENTORY_UNIT_LIST))
+      .min(1)
+      .max(INVENTORY_UNIT_LIST.length)
+      .refine((arr) => new Set(arr).size === arr.length, {
+        message: "Allowed order units must not contain duplicates",
+      })
+      .optional(),
+    minOrderQuantity: positiveIntSchema("Minimum order quantity").optional(),
+    minOrderUnit: z.enum(INVENTORY_UNIT_LIST).optional(),
+    maxOrderBaseEggs: z
+      .union([
+        z.null(),
+        z.number().int().min(1).max(10_000_000),
+      ])
+      .optional(),
+    displayOrder: nonNegativeIntSchema("Display order").optional(),
     isActive: z.boolean().optional(),
     notes: optionalText(500),
   })

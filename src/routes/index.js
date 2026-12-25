@@ -1,6 +1,7 @@
 import { Router } from "express";
 import adminRoutes from "./adminRoutes.js";
 import authRoutes from "./authRoutes.js";
+import catalogRoutes from "./catalogRoutes.js";
 import deliveriesRoutes from "./deliveriesRoutes.js";
 import deliveryRoutes from "./deliveryRoutes.js";
 import healthRoutes from "./healthRoutes.js";
@@ -20,6 +21,7 @@ router.use("/deliveries", deliveriesRoutes);
 router.use("/shops", shopRoutes);
 router.use("/shopkeeper", shopkeeperRoutes);
 router.use("/inventory", inventoryRoutes);
+router.use("/catalog", catalogRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/reports", reportRoutes);
 

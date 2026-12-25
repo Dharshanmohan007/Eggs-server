@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
+import { SKU_REGEX } from "../constants/catalog.js";
 import { INVENTORY_UNIT_LIST, INVENTORY_UNITS } from "../constants/inventory.js";
+import { convertToBaseEggs } from "../utils/inventoryConversions.js";
 
 const positiveIntegerValidator = {
   validator: (value) => Number.isInteger(value) && value >= 1,
@@ -132,6 +134,70 @@ const inventoryItemSchema = new mongoose.Schema(
       ref: "User",
       default: null,
     },
+    category: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "ProductCategory",
+      default: null,
+    },
+    sku: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: [40, "SKU cannot exceed 40 characters"],
+      default: null,
+      validate: {
+        validator: (value) => value === null || SKU_REGEX.test(value),
+        message:
+          "SKU must be 2–40 characters of uppercase letters, digits, hyphens, or underscores",
+      },
+    },
+    catalogDescription: {
+      type: String,
+      trim: true,
+      maxlength: [500, "Catalog description cannot exceed 500 characters"],
+      default: "",
+    },
+    catalogVisible: {
+      type: Boolean,
+      default: true,
+    },
+    allowedOrderUnits: {
+      type: [String],
+      enum: INVENTORY_UNIT_LIST,
+      default: () => [...INVENTORY_UNIT_LIST],
+      validate: {
+        validator: (units) =>
+          Array.isArray(units) &&
+          units.length >= 1 &&
+          new Set(units).size === units.length,
+        message:
+          "Allowed order units must contain at least one unique supported unit",
+      },
+    },
+    minOrderQuantity: {
+      type: Number,
+      default: 1,
+      validate: positiveIntegerValidator,
+    },
+    minOrderUnit: {
+      type: String,
+      enum: INVENTORY_UNIT_LIST,
+      default: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+    },
+    maxOrderBaseEggs: {
+      type: Number,
+      default: null,
+      validate: {
+        validator: (value) =>
+          value === null || (Number.isInteger(value) && value >= 1),
+        message: "Max order base eggs must be null or a positive integer",
+      },
+    },
+    displayOrder: {
+      type: Number,
+      default: 0,
+      validate: nonNegativeIntegerValidator,
+    },
     isActive: {
       type: Boolean,
       default: true,
@@ -165,10 +231,58 @@ const inventoryItemSchema = new mongoose.Schema(
 inventoryItemSchema.index({ normalizedName: 1 }, { unique: true });
 inventoryItemSchema.index({ isActive: 1, availableBaseEggs: 1 });
 inventoryItemSchema.index({ eggType: 1, grade: 1 });
+inventoryItemSchema.index({ isActive: 1, catalogVisible: 1, displayOrder: 1 });
+inventoryItemSchema.index({ category: 1, isActive: 1, catalogVisible: 1 });
+inventoryItemSchema.index(
+  { sku: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { sku: { $type: "string" } },
+  }
+);
 
 inventoryItemSchema.pre("validate", function () {
   if (this.itemName) {
     this.normalizedName = this.itemName.trim().toLowerCase();
+  }
+  if (this.sku === "") {
+    this.sku = null;
+  }
+  if (
+    Array.isArray(this.allowedOrderUnits) &&
+    this.allowedOrderUnits.length > 0 &&
+    !this.allowedOrderUnits.includes(this.minOrderUnit)
+  ) {
+    throw new Error(
+      "Minimum order unit must be included in allowedOrderUnits"
+    );
+  }
+  if (
+    this.packagingConfig &&
+    Number.isInteger(this.packagingConfig.eggsPerTray) &&
+    this.packagingConfig.eggsPerTray >= 1 &&
+    Number.isInteger(this.packagingConfig.traysPerBox) &&
+    this.packagingConfig.traysPerBox >= 1 &&
+    Number.isInteger(this.packagingConfig.traysPerRack) &&
+    this.packagingConfig.traysPerRack >= 1 &&
+    Number.isInteger(this.minOrderQuantity) &&
+    this.minOrderQuantity >= 1 &&
+    INVENTORY_UNIT_LIST.includes(this.minOrderUnit)
+  ) {
+    const { baseEggs: minOrderBaseEggs } = convertToBaseEggs(
+      this.minOrderQuantity,
+      this.minOrderUnit,
+      this.packagingConfig
+    );
+    if (
+      this.maxOrderBaseEggs !== null &&
+      this.maxOrderBaseEggs !== undefined &&
+      this.maxOrderBaseEggs < minOrderBaseEggs
+    ) {
+      throw new Error(
+        "Maximum order base eggs cannot be less than minimum order base eggs"
+      );
+    }
   }
 });
 

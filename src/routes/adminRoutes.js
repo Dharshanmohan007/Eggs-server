@@ -12,6 +12,13 @@ import {
 import { getAuditLogs } from "../controllers/auditLogController.js";
 import { getDashboard } from "../controllers/dashboardController.js";
 import {
+  approveAdminOrderController,
+  expireOverdueOrdersController,
+  getAdminOrderByIdController,
+  getAdminOrdersController,
+  rejectAdminOrderController,
+} from "../controllers/orderController.js";
+import {
   authenticate,
   authorizeRoles,
   requirePasswordUpdated,
@@ -28,6 +35,13 @@ import {
   reasonBodySchema,
   userIdParamSchema,
 } from "../validators/adminUserValidators.js";
+import {
+  adminOrderListQuerySchema,
+  approveOrderSchema,
+  expireOverdueOrdersBodySchema,
+  orderIdParamSchema,
+  rejectOrderSchema,
+} from "../validators/orderValidators.js";
 import { listAuditLogsQuerySchema } from "../validators/auditLogValidators.js";
 
 const router = Router();
@@ -61,6 +75,35 @@ router.patch(
   validateParams(userIdParamSchema),
   validateBody(reactivateBodySchema),
   reactivateUser
+);
+
+// Admin Order Review Foundation
+router.get(
+  "/orders",
+  validateQuery(adminOrderListQuerySchema),
+  getAdminOrdersController
+);
+router.post(
+  "/orders/expire-overdue",
+  validateBody(expireOverdueOrdersBodySchema),
+  expireOverdueOrdersController
+);
+router.get(
+  "/orders/:orderId",
+  validateParams(orderIdParamSchema),
+  getAdminOrderByIdController
+);
+router.patch(
+  "/orders/:orderId/approve",
+  validateParams(orderIdParamSchema),
+  validateBody(approveOrderSchema),
+  approveAdminOrderController
+);
+router.patch(
+  "/orders/:orderId/reject",
+  validateParams(orderIdParamSchema),
+  validateBody(rejectOrderSchema),
+  rejectAdminOrderController
 );
 
 export default router;

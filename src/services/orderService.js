@@ -1,0 +1,1226 @@
+import crypto from "crypto";
+import mongoose from "mongoose";
+import { NOTIFICATION_TYPES, ROLES } from "../constants/auth.js";
+import { INVENTORY_MOVEMENT_TYPES } from "../constants/inventory.js";
+import {
+  canTransitionOrderStatus,
+  ORDER_MUTATION_SOURCES,
+  ORDER_PENDING_EXPIRY_MS,
+  ORDER_RESERVATION_STATUSES,
+  ORDER_STATUSES,
+} from "../constants/order.js";
+import Cart from "../models/Cart.js";
+import {
+  ensureOrderCounterInitialized,
+  generateOrderReference,
+} from "../models/Counter.js";
+import Order from "../models/Order.js";
+import Shop, { SHOP_STATUSES } from "../models/Shop.js";
+import AppError from "../utils/AppError.js";
+import { sumPaise } from "../utils/currency.js";
+import { escapeRegex } from "../utils/duration.js";
+import { recordAuditLog } from "./auditService.js";
+import {
+  computeOrderPriceChecksum,
+  validateCatalogLineForShop,
+} from "./cartService.js";
+import { resolveShopCatalogItemsMap } from "./catalogService.js";
+import { reserveStockForOrder, releaseStockForOrder, runTransaction } from "./inventoryService.js";
+import { createNotification, notifyActiveAdmins } from "./notificationService.js";
+import {
+  expireOrderById,
+  expireOverduePendingOrders,
+} from "./orderExpiryService.js";
+
+const computeCheckoutFingerprint = ({
+  shopId,
+  expectedTotalPaise,
+  priceChecksum,
+  notes = "",
+}) => {
+  const canonical = {
+    shopId: shopId.toString(),
+    expectedTotalPaise,
+    priceChecksum,
+    notes: notes.trim(),
+  };
+
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(canonical))
+    .digest("hex");
+};
+
+const isDuplicateIdempotencyError = (error) => {
+  if (error?.code !== 11000) return false;
+  const msg = error?.message || "";
+  const keyPattern = error?.keyPattern || {};
+  return Boolean(keyPattern.idempotencyKey || msg.includes("idempotencyKey"));
+};
+
+const serializeOrderItem = (item) => ({
+  id: item._id?.toString?.() || null,
+  inventoryItemId:
+    item.inventoryItem?._id?.toString?.() ||
+    item.inventoryItem?.toString?.() ||
+    item.inventoryItem,
+  sku: item.sku ?? null,
+  itemName: item.itemName,
+  eggType: item.eggType,
+  grade: item.grade ?? "",
+  categorySnapshot: item.categorySnapshot || null,
+  packagingSnapshot: item.packagingSnapshot,
+  requestedUnit: item.requestedUnit,
+  requestedQuantity: item.requestedQuantity,
+  baseEggs: item.baseEggs,
+  pricePerEggPaise: item.pricePerEggPaise,
+  priceSource: item.priceSource,
+  unitPricePaise: item.unitPricePaise,
+  lineTotalPaise: item.lineTotalPaise,
+});
+
+export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
+  const plain = typeof doc.toObject === "function" ? doc.toObject() : doc;
+  const reviewDeadlineMs = plain.reviewDeadline
+    ? new Date(plain.reviewDeadline).getTime()
+    : 0;
+  const canCancel =
+    plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    reviewDeadlineMs > now.getTime();
+
+  return {
+    id: plain._id.toString(),
+    orderReference: plain.orderReference,
+    shopId:
+      plain.shop?._id?.toString?.() ||
+      plain.shop?.toString?.() ||
+      plain.shop,
+    shopSnapshot: plain.shopSnapshot,
+    shopkeeperId:
+      plain.shopkeeper?._id?.toString?.() ||
+      plain.shopkeeper?.toString?.() ||
+      plain.shopkeeper,
+    items: (plain.items || []).map(serializeOrderItem),
+    totalBaseEggs: plain.totalBaseEggs,
+    currency: plain.currency || "INR",
+    subtotalPaise: plain.subtotalPaise,
+    totalPaise: plain.totalPaise,
+    priceChecksum: plain.priceChecksum,
+    orderStatus: plain.orderStatus,
+    reservationStatus: plain.reservationStatus,
+    canCancel,
+    notes: plain.notes ?? "",
+    submittedAt: plain.submittedAt,
+    reviewDeadline: plain.reviewDeadline,
+    approvedAt: plain.approvedAt ?? null,
+    rejectedAt: plain.rejectedAt ?? null,
+    cancelledAt: plain.cancelledAt ?? null,
+    expiredAt: plain.expiredAt ?? null,
+    rejectionReason: plain.rejectionReason ?? "",
+    cancellationReason: plain.cancellationReason ?? "",
+    statusHistory: (plain.statusHistory || []).map((entry) => ({
+      status: entry.status,
+      previousStatus: entry.previousStatus ?? null,
+      changedByRole: entry.changedByRole,
+      reason: entry.reason ?? "",
+      changedAt: entry.changedAt,
+    })),
+    createdAt: plain.createdAt,
+    updatedAt: plain.updatedAt,
+  };
+};
+
+export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
+  const plain = typeof doc.toObject === "function" ? doc.toObject() : doc;
+  const reviewDeadlineMs = plain.reviewDeadline
+    ? new Date(plain.reviewDeadline).getTime()
+    : 0;
+
+  return {
+    id: plain._id.toString(),
+    orderReference: plain.orderReference,
+    shop:
+      plain.shop && plain.shop._id
+        ? {
+            id: plain.shop._id.toString(),
+            shopName: plain.shop.shopName,
+            ownerName: plain.shop.ownerName,
+            phone: plain.shop.phone,
+            city: plain.shop.city,
+            status: plain.shop.status,
+          }
+        : plain.shop?.toString?.() || plain.shop,
+    shopSnapshot: plain.shopSnapshot,
+    shopkeeper:
+      plain.shopkeeper && plain.shopkeeper._id
+        ? {
+            id: plain.shopkeeper._id.toString(),
+            fullName: plain.shopkeeper.fullName,
+            email: plain.shopkeeper.email,
+            phone: plain.shopkeeper.phone,
+          }
+        : plain.shopkeeper?.toString?.() || plain.shopkeeper,
+    items: (plain.items || []).map(serializeOrderItem),
+    totalBaseEggs: plain.totalBaseEggs,
+    currency: plain.currency || "INR",
+    subtotalPaise: plain.subtotalPaise,
+    totalPaise: plain.totalPaise,
+    priceChecksum: plain.priceChecksum,
+    orderStatus: plain.orderStatus,
+    reservationStatus: plain.reservationStatus,
+    isOverduePending:
+      plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+      reviewDeadlineMs <= now.getTime(),
+    notes: plain.notes ?? "",
+    adminNotes: plain.adminNotes ?? "",
+    rejectionReason: plain.rejectionReason ?? "",
+    cancellationReason: plain.cancellationReason ?? "",
+    reviewedBy:
+      plain.reviewedBy && plain.reviewedBy._id
+        ? {
+            id: plain.reviewedBy._id.toString(),
+            fullName: plain.reviewedBy.fullName,
+            email: plain.reviewedBy.email,
+          }
+        : plain.reviewedBy?.toString?.() || null,
+    submittedAt: plain.submittedAt,
+    reviewDeadline: plain.reviewDeadline,
+    approvedAt: plain.approvedAt ?? null,
+    rejectedAt: plain.rejectedAt ?? null,
+    cancelledAt: plain.cancelledAt ?? null,
+    expiredAt: plain.expiredAt ?? null,
+    idempotencyKey: plain.idempotencyKey ?? null,
+    reservationMetadata: plain.reservationMetadata || null,
+    statusHistory: (plain.statusHistory || []).map((entry) => ({
+      status: entry.status,
+      previousStatus: entry.previousStatus ?? null,
+      changedBy:
+        entry.changedBy?._id?.toString?.() ||
+        entry.changedBy?.toString?.() ||
+        null,
+      changedByRole: entry.changedByRole,
+      source: entry.source,
+      reason: entry.reason ?? "",
+      changedAt: entry.changedAt,
+    })),
+    createdAt: plain.createdAt,
+    updatedAt: plain.updatedAt,
+  };
+};
+
+const loadPopulatedAdminOrder = async (orderId, session = null) => {
+  const query = Order.findById(orderId)
+    .populate("shop", "shopName ownerName phone city status")
+    .populate("shopkeeper", "fullName email phone")
+    .populate("reviewedBy", "fullName email");
+  if (session) {
+    query.session(session);
+  }
+  return query.lean();
+};
+
+export const checkoutCart = async ({
+  linkedShop,
+  actingUser,
+  payload,
+  idempotencyKey = null,
+  ipAddress = null,
+  now = null,
+  beforeCommitHook = null,
+}) => {
+  if (linkedShop.status !== SHOP_STATUSES.ACTIVE) {
+    throw AppError.forbidden(
+      "Orders cannot be placed while your shop account is inactive",
+      "SHOP_INACTIVE"
+    );
+  }
+
+  const effectiveIdempotencyKey = idempotencyKey?.trim() || null;
+  const requestFingerprint = computeCheckoutFingerprint({
+    shopId: linkedShop._id,
+    expectedTotalPaise: payload.expectedTotalPaise,
+    priceChecksum: payload.priceChecksum,
+    notes: payload.notes || "",
+  });
+
+  if (effectiveIdempotencyKey) {
+    const existingPre = await Order.findOne({
+      shop: linkedShop._id,
+      idempotencyKey: effectiveIdempotencyKey,
+    }).lean();
+
+    if (existingPre) {
+      if (existingPre.requestFingerprint !== requestFingerprint) {
+        throw AppError.conflict(
+          "Idempotency key has already been used with a different checkout payload",
+          "IDEMPOTENCY_KEY_REUSED"
+        );
+      }
+      return {
+        order: serializeShopkeeperOrder(existingPre),
+        idempotentReplay: true,
+      };
+    }
+  }
+
+  const effectiveNow = now ? new Date(now) : new Date();
+  await ensureOrderCounterInitialized(effectiveNow);
+
+  try {
+    return await runTransaction(async (session) => {
+      const shop = await Shop.findById(linkedShop._id).session(session);
+      if (!shop) {
+        throw AppError.notFound("Linked shop was not found", "SHOP_NOT_FOUND");
+      }
+      if (shop.status !== SHOP_STATUSES.ACTIVE) {
+        throw AppError.forbidden(
+          "Orders cannot be placed while your shop account is inactive",
+          "SHOP_INACTIVE"
+        );
+      }
+
+      if (effectiveIdempotencyKey) {
+        const existingInTx = await Order.findOne({
+          shop: shop._id,
+          idempotencyKey: effectiveIdempotencyKey,
+        })
+          .session(session)
+          .lean();
+
+        if (existingInTx) {
+          if (existingInTx.requestFingerprint !== requestFingerprint) {
+            throw AppError.conflict(
+              "Idempotency key has already been used with a different checkout payload",
+              "IDEMPOTENCY_KEY_REUSED"
+            );
+          }
+          return {
+            order: serializeShopkeeperOrder(existingInTx),
+            idempotentReplay: true,
+          };
+        }
+      }
+
+      const cart = await Cart.findOne({ shop: shop._id }).session(session);
+      if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) {
+        throw AppError.badRequest(
+          "Your cart is empty. Add eligible products before checking out.",
+          "EMPTY_CART"
+        );
+      }
+
+      const itemIds = cart.items.map((line) => line.inventoryItem);
+      const catalogMap = await resolveShopCatalogItemsMap({
+        shopId: shop._id,
+        shopIsActive: true,
+        inventoryItemIds: itemIds,
+        session,
+      });
+
+      const verifiedLines = [];
+      for (const line of cart.items) {
+        const idStr = line.inventoryItem.toString();
+        const resolved = catalogMap.get(idStr);
+        const validated = validateCatalogLineForShop({
+          inventoryItemId: idStr,
+          rawItem: resolved?.rawItem || null,
+          override: resolved?.override || null,
+          catalogView: resolved?.catalogView || null,
+          requestedUnit: line.requestedUnit,
+          requestedQuantity: line.requestedQuantity,
+        });
+        verifiedLines.push(validated);
+      }
+
+      const computedSubtotalPaise = sumPaise(
+        verifiedLines.map((line) => line.lineTotalPaise)
+      );
+      const computedTotalPaise = computedSubtotalPaise;
+      const computedChecksum = computeOrderPriceChecksum(verifiedLines);
+
+      if (
+        payload.expectedTotalPaise !== computedTotalPaise ||
+        payload.priceChecksum !== computedChecksum
+      ) {
+        throw AppError.conflict(
+          "Product prices or cart totals have changed since your last review. Please refresh your cart before submitting.",
+          "PRICE_CHANGED",
+          {
+            expectedTotalPaise: payload.expectedTotalPaise,
+            currentTotalPaise: computedTotalPaise,
+            expectedPriceChecksum: payload.priceChecksum,
+            currentPriceChecksum: computedChecksum,
+            items: verifiedLines.map((line) => ({
+              inventoryItemId: line.inventoryItemId,
+              itemName: line.catalogView.itemName,
+              requestedUnit: line.requestedUnit,
+              requestedQuantity: line.requestedQuantity,
+              pricePerEggPaise: line.pricePerEggPaise,
+              unitPricePaise: line.unitPricePaise,
+              lineTotalPaise: line.lineTotalPaise,
+              priceSource: line.priceSource,
+            })),
+          }
+        );
+      }
+
+      const txNow = now ? new Date(now) : new Date();
+      const orderId = new mongoose.Types.ObjectId();
+      const orderReference = await generateOrderReference(txNow, session);
+
+      const snapshotItems = verifiedLines.map((line) => {
+        const raw = line.rawItem;
+        const categoryDoc =
+          raw.category && typeof raw.category === "object" && raw.category._id
+            ? {
+                categoryId: raw.category._id,
+                eggTypeKey: raw.category.eggTypeKey || null,
+                name: raw.category.name || null,
+              }
+            : null;
+
+        return {
+          inventoryItem: raw._id,
+          sku: raw.sku ?? null,
+          itemName: raw.itemName,
+          eggType: raw.eggType,
+          grade: raw.grade ?? "",
+          categorySnapshot: categoryDoc,
+          packagingSnapshot: {
+            eggsPerTray: raw.packagingConfig.eggsPerTray,
+            traysPerBox: raw.packagingConfig.traysPerBox,
+            traysPerRack: raw.packagingConfig.traysPerRack,
+          },
+          requestedUnit: line.requestedUnit,
+          requestedQuantity: line.requestedQuantity,
+          baseEggs: line.baseEggs,
+          pricePerEggPaise: line.pricePerEggPaise,
+          priceSource: line.priceSource,
+          unitPricePaise: line.unitPricePaise,
+          lineTotalPaise: line.lineTotalPaise,
+        };
+      });
+
+      const reservationLines = snapshotItems.map((item) => ({
+        inventoryItemId: item.inventoryItem,
+        itemName: item.itemName,
+        eggType: item.eggType,
+        grade: item.grade,
+        requestedUnit: item.requestedUnit,
+        requestedQuantity: item.requestedQuantity,
+        baseEggs: item.baseEggs,
+      }));
+
+      await reserveStockForOrder({
+        orderItems: reservationLines,
+        orderId,
+        orderReference,
+        actingUserId: actingUser._id,
+        session,
+      });
+
+      const totalBaseEggs = snapshotItems.reduce(
+        (sum, line) => sum + line.baseEggs,
+        0
+      );
+      const reviewDeadline = new Date(txNow.getTime() + ORDER_PENDING_EXPIRY_MS);
+
+      const [createdOrder] = await Order.create(
+        [
+          {
+            _id: orderId,
+            orderReference,
+            shop: shop._id,
+            shopSnapshot: {
+              shopName: shop.shopName,
+              ownerName: shop.ownerName,
+              phone: shop.phone,
+              address: shop.address,
+              area: shop.area ?? "",
+              city: shop.city,
+              state: shop.state ?? "",
+              pincode: shop.pincode ?? "",
+            },
+            shopkeeper: actingUser._id,
+            items: snapshotItems,
+            totalBaseEggs,
+            currency: "INR",
+            subtotalPaise: computedSubtotalPaise,
+            totalPaise: computedTotalPaise,
+            priceChecksum: computedChecksum,
+            orderStatus: ORDER_STATUSES.PENDING_REVIEW,
+            reservationStatus: ORDER_RESERVATION_STATUSES.RESERVED,
+            statusHistory: [
+              {
+                status: ORDER_STATUSES.PENDING_REVIEW,
+                previousStatus: null,
+                changedBy: actingUser._id,
+                changedByRole: ROLES.SHOPKEEPER,
+                source: ORDER_MUTATION_SOURCES.CHECKOUT,
+                reason: "Order submitted by shopkeeper for admin review",
+                changedAt: txNow,
+              },
+            ],
+            reservationMetadata: {
+              reservedAt: txNow,
+              releasedAt: null,
+              releaseReason: "",
+              operationKeyPrefix: `order:${orderId.toString()}`,
+            },
+            idempotencyKey: effectiveIdempotencyKey,
+            requestFingerprint,
+            notes: (payload.notes || "").trim(),
+            submittedAt: txNow,
+            reviewDeadline,
+            createdBy: actingUser._id,
+            lastUpdatedBy: actingUser._id,
+          },
+        ],
+        { session }
+      );
+
+      cart.items = [];
+      cart.subtotalPaise = 0;
+      cart.totalPaise = 0;
+      cart.priceChecksum = computeOrderPriceChecksum([]);
+      cart.lastSyncedAt = txNow;
+      cart.shopkeeper = actingUser._id;
+      await cart.save({ session });
+
+      if (typeof beforeCommitHook === "function") {
+        await beforeCommitHook({ session, order: createdOrder });
+      }
+
+      await notifyActiveAdmins({
+        title: `New Shop Order: ${orderReference}`,
+        message: `${shop.shopName} submitted order ${orderReference} (${totalBaseEggs} eggs, ₹${(
+          computedTotalPaise / 100
+        ).toFixed(2)}) awaiting admin approval.`,
+        type: NOTIFICATION_TYPES.ORDER_SUBMITTED,
+        relatedEntityType: "Order",
+        relatedEntityId: createdOrder._id,
+        session,
+        throwOnError: true,
+      });
+
+      await recordAuditLog({
+        userId: actingUser._id,
+        action: "ORDER_SUBMITTED",
+        module: "ORDERS",
+        entityType: "Order",
+        entityId: createdOrder._id,
+        description: `Shopkeeper submitted order ${orderReference} for shop ${shop.shopName} (${totalBaseEggs} eggs reserved)`,
+        metadata: {
+          orderReference,
+          shopId: shop._id.toString(),
+          shopName: shop.shopName,
+          totalBaseEggs,
+          totalPaise: computedTotalPaise,
+          priceChecksum: computedChecksum,
+          idempotencyKey: effectiveIdempotencyKey,
+        },
+        ipAddress,
+        session,
+        throwOnError: true,
+      });
+
+      return {
+        order: serializeShopkeeperOrder(createdOrder, { now: txNow }),
+        idempotentReplay: false,
+      };
+    });
+  } catch (error) {
+    if (effectiveIdempotencyKey && isDuplicateIdempotencyError(error)) {
+      const existing = await Order.findOne({
+        shop: linkedShop._id,
+        idempotencyKey: effectiveIdempotencyKey,
+      }).lean();
+
+      if (existing) {
+        if (existing.requestFingerprint !== requestFingerprint) {
+          throw AppError.conflict(
+            "Idempotency key has already been used with a different checkout payload",
+            "IDEMPOTENCY_KEY_REUSED"
+          );
+        }
+        return {
+          order: serializeShopkeeperOrder(existing),
+          idempotentReplay: true,
+        };
+      }
+    }
+    throw error;
+  }
+};
+
+export const listShopkeeperOrders = async ({ linkedShop, query = {} }) => {
+  const { status, search, page = 1, limit = 20 } = query;
+
+  await expireOverduePendingOrders({
+    shopId: linkedShop._id,
+    limit: 15,
+    source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+  });
+
+  const filter = { shop: linkedShop._id };
+  if (status) {
+    filter.orderStatus = status;
+  }
+  if (search) {
+    const regex = new RegExp(escapeRegex(search.trim()), "i");
+    filter.$or = [
+      { orderReference: regex },
+      { "items.itemName": regex },
+      { "items.sku": regex },
+    ];
+  }
+
+  const skip = (page - 1) * limit;
+  const [docs, totalItems] = await Promise.all([
+    Order.find(filter)
+      .sort({ submittedAt: -1, _id: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    Order.countDocuments(filter),
+  ]);
+
+  return {
+    orders: docs.map((doc) => serializeShopkeeperOrder(doc)),
+    pagination: {
+      page,
+      limit,
+      totalItems,
+      totalPages: Math.max(1, Math.ceil(totalItems / limit)),
+    },
+  };
+};
+
+export const getShopkeeperOrderById = async ({ linkedShop, orderId }) => {
+  let order = await Order.findById(orderId).lean();
+  if (!order) {
+    throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+  }
+
+  if (order.shop.toString() !== linkedShop._id.toString()) {
+    throw AppError.forbidden(
+      "You do not have permission to access this order",
+      "ORDER_ACCESS_DENIED"
+    );
+  }
+
+  const now = new Date();
+  if (
+    order.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    order.reviewDeadline &&
+    new Date(order.reviewDeadline).getTime() <= now.getTime()
+  ) {
+    await expireOrderById({
+      orderId: order._id,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      now,
+    });
+    order = await Order.findById(order._id).lean();
+  }
+
+  return serializeShopkeeperOrder(order);
+};
+
+export const cancelShopkeeperOrder = async ({
+  linkedShop,
+  actingUser,
+  orderId,
+  reason = "",
+  ipAddress = null,
+  beforeCommitHook = null,
+}) => {
+  if (linkedShop.status !== SHOP_STATUSES.ACTIVE) {
+    throw AppError.forbidden(
+      "Orders cannot be cancelled while your shop account is inactive",
+      "SHOP_INACTIVE"
+    );
+  }
+
+  const precheck = await Order.findById(orderId)
+    .select("shop orderStatus reviewDeadline")
+    .lean();
+
+  if (!precheck) {
+    throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+  }
+
+  if (precheck.shop.toString() !== linkedShop._id.toString()) {
+    throw AppError.forbidden(
+      "You do not have permission to cancel this order",
+      "ORDER_ACCESS_DENIED"
+    );
+  }
+
+  const nowPre = new Date();
+  if (
+    precheck.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    precheck.reviewDeadline &&
+    new Date(precheck.reviewDeadline).getTime() <= nowPre.getTime()
+  ) {
+    await expireOrderById({
+      orderId: precheck._id,
+      actingUserId: null,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      ipAddress,
+      now: nowPre,
+    });
+    throw AppError.conflict(
+      "Pending order has expired after 24 hours and reserved stock has been released",
+      "ORDER_EXPIRED"
+    );
+  }
+
+  const cleanedReason = (reason || "").trim() || "Cancelled by shopkeeper";
+
+  let overdueDetectedInTx = false;
+
+  const result = await runTransaction(async (session) => {
+    const order = await Order.findById(orderId).session(session);
+    if (!order) {
+      throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+    }
+
+    if (order.shop.toString() !== linkedShop._id.toString()) {
+      throw AppError.forbidden(
+        "You do not have permission to cancel this order",
+        "ORDER_ACCESS_DENIED"
+      );
+    }
+
+    if (order.orderStatus === ORDER_STATUSES.CANCELLED) {
+      return {
+        order: serializeShopkeeperOrder(order),
+        alreadyCancelled: true,
+      };
+    }
+
+    const now = new Date();
+    if (
+      order.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+      order.reviewDeadline &&
+      order.reviewDeadline.getTime() <= now.getTime()
+    ) {
+      overdueDetectedInTx = true;
+      return null;
+    }
+
+    if (
+      order.orderStatus !== ORDER_STATUSES.PENDING_REVIEW ||
+      !canTransitionOrderStatus(order.orderStatus, ORDER_STATUSES.CANCELLED)
+    ) {
+      throw AppError.conflict(
+        `Order cannot be cancelled while in ${order.orderStatus} status`,
+        "CANCELLATION_NOT_ALLOWED"
+      );
+    }
+
+    const updated = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        shop: linkedShop._id,
+        orderStatus: ORDER_STATUSES.PENDING_REVIEW,
+        reservationStatus: ORDER_RESERVATION_STATUSES.RESERVED,
+        reviewDeadline: { $gt: now },
+        __v: order.__v,
+      },
+      {
+        $set: {
+          orderStatus: ORDER_STATUSES.CANCELLED,
+          reservationStatus: ORDER_RESERVATION_STATUSES.RELEASED,
+          cancelledAt: now,
+          cancellationReason: cleanedReason,
+          lastUpdatedBy: actingUser._id,
+          "reservationMetadata.releasedAt": now,
+          "reservationMetadata.releaseReason": cleanedReason,
+        },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUSES.CANCELLED,
+            previousStatus: ORDER_STATUSES.PENDING_REVIEW,
+            changedBy: actingUser._id,
+            changedByRole: ROLES.SHOPKEEPER,
+            source: ORDER_MUTATION_SOURCES.SHOPKEEPER_CANCEL,
+            reason: cleanedReason,
+            changedAt: now,
+          },
+        },
+        $inc: { __v: 1 },
+      },
+      { session, returnDocument: "after" }
+    );
+
+    if (!updated) {
+      throw AppError.conflict(
+        "Order status changed concurrently during cancellation. Please refresh and retry.",
+        "CONCURRENT_ORDER_MODIFICATION"
+      );
+    }
+
+    await releaseStockForOrder({
+      orderItems: order.items,
+      orderId: order._id,
+      orderReference: order.orderReference,
+      movementType: INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE,
+      reason: `Shopkeeper cancelled order ${order.orderReference}: ${cleanedReason}`,
+      actingUserId: actingUser._id,
+      session,
+    });
+
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, order: updated });
+    }
+
+    await notifyActiveAdmins({
+      title: `Order Cancelled: ${order.orderReference}`,
+      message: `${order.shopSnapshot.shopName} cancelled pending order ${order.orderReference}. Reserved stock (${order.totalBaseEggs} eggs) has been released.`,
+      type: NOTIFICATION_TYPES.ORDER_CANCELLED,
+      relatedEntityType: "Order",
+      relatedEntityId: order._id,
+      session,
+      throwOnError: true,
+    });
+
+    await recordAuditLog({
+      userId: actingUser._id,
+      action: "ORDER_CANCELLED",
+      module: "ORDERS",
+      entityType: "Order",
+      entityId: order._id,
+      description: `Shopkeeper cancelled order ${order.orderReference}; released ${order.totalBaseEggs} reserved eggs`,
+      metadata: {
+        orderReference: order.orderReference,
+        shopId: order.shop.toString(),
+        reason: cleanedReason,
+        releasedBaseEggs: order.totalBaseEggs,
+      },
+      ipAddress,
+      session,
+      throwOnError: true,
+    });
+
+    return {
+      order: serializeShopkeeperOrder(updated, { now }),
+      alreadyCancelled: false,
+    };
+  });
+
+  if (overdueDetectedInTx) {
+    await expireOrderById({
+      orderId,
+      actingUserId: null,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      ipAddress,
+    });
+    throw AppError.conflict(
+      "Pending order has expired after 24 hours and reserved stock has been released",
+      "ORDER_EXPIRED"
+    );
+  }
+
+  return result;
+};
+
+export const listAdminOrders = async ({ query = {} }) => {
+  const { status, shopId, search, page = 1, limit = 20 } = query;
+
+  await expireOverduePendingOrders({
+    shopId: shopId || null,
+    limit: 25,
+    source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+  });
+
+  const filter = {};
+  if (status) {
+    filter.orderStatus = status;
+  }
+  if (shopId) {
+    filter.shop = shopId;
+  }
+  if (search) {
+    const regex = new RegExp(escapeRegex(search.trim()), "i");
+    filter.$or = [
+      { orderReference: regex },
+      { "shopSnapshot.shopName": regex },
+      { "shopSnapshot.city": regex },
+      { "items.itemName": regex },
+    ];
+  }
+
+  const skip = (page - 1) * limit;
+  const [docs, totalItems] = await Promise.all([
+    Order.find(filter)
+      .populate("shop", "shopName ownerName phone city status")
+      .populate("shopkeeper", "fullName email phone")
+      .populate("reviewedBy", "fullName email")
+      .sort({ submittedAt: -1, _id: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    Order.countDocuments(filter),
+  ]);
+
+  return {
+    orders: docs.map((doc) => serializeAdminOrder(doc)),
+    pagination: {
+      page,
+      limit,
+      totalItems,
+      totalPages: Math.max(1, Math.ceil(totalItems / limit)),
+    },
+  };
+};
+
+export const getAdminOrderById = async ({ orderId }) => {
+  let doc = await loadPopulatedAdminOrder(orderId);
+  if (!doc) {
+    throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+  }
+
+  const now = new Date();
+  if (
+    doc.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    doc.reviewDeadline &&
+    new Date(doc.reviewDeadline).getTime() <= now.getTime()
+  ) {
+    await expireOrderById({
+      orderId: doc._id,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      now,
+    });
+    doc = await loadPopulatedAdminOrder(orderId);
+  }
+
+  return serializeAdminOrder(doc);
+};
+
+export const approveAdminOrder = async ({
+  orderId,
+  actingUser,
+  adminNotes = "",
+  ipAddress = null,
+  beforeCommitHook = null,
+}) => {
+  const precheck = await Order.findById(orderId)
+    .select("orderStatus reviewDeadline")
+    .lean();
+
+  if (!precheck) {
+    throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+  }
+
+  const nowPre = new Date();
+  if (
+    precheck.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    precheck.reviewDeadline &&
+    new Date(precheck.reviewDeadline).getTime() <= nowPre.getTime()
+  ) {
+    await expireOrderById({
+      orderId: precheck._id,
+      actingUserId: actingUser._id,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      ipAddress,
+      now: nowPre,
+    });
+    throw AppError.conflict(
+      "Pending order has expired after 24 hours and reserved stock has been released",
+      "ORDER_EXPIRED"
+    );
+  }
+
+  const cleanedNotes = (adminNotes || "").trim();
+  let overdueDetectedInTx = false;
+
+  const approvedOrder = await runTransaction(async (session) => {
+    const order = await Order.findById(orderId).session(session);
+    if (!order) {
+      throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+    }
+
+    const now = new Date();
+    if (
+      order.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+      order.reviewDeadline &&
+      order.reviewDeadline.getTime() <= now.getTime()
+    ) {
+      overdueDetectedInTx = true;
+      return null;
+    }
+
+    if (!canTransitionOrderStatus(order.orderStatus, ORDER_STATUSES.APPROVED)) {
+      throw AppError.conflict(
+        `Order cannot be approved while in ${order.orderStatus} status`,
+        "INVALID_STATUS_TRANSITION"
+      );
+    }
+
+    if (order.reservationStatus !== ORDER_RESERVATION_STATUSES.RESERVED) {
+      throw AppError.conflict(
+        "Order does not hold an active inventory reservation and cannot be approved",
+        "MISSING_STOCK_RESERVATION"
+      );
+    }
+
+    const updated = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        orderStatus: ORDER_STATUSES.PENDING_REVIEW,
+        reservationStatus: ORDER_RESERVATION_STATUSES.RESERVED,
+        reviewDeadline: { $gt: now },
+        __v: order.__v,
+      },
+      {
+        $set: {
+          orderStatus: ORDER_STATUSES.APPROVED,
+          approvedAt: now,
+          reviewedBy: actingUser._id,
+          adminNotes: cleanedNotes,
+          lastUpdatedBy: actingUser._id,
+        },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUSES.APPROVED,
+            previousStatus: ORDER_STATUSES.PENDING_REVIEW,
+            changedBy: actingUser._id,
+            changedByRole: actingUser.role,
+            source: ORDER_MUTATION_SOURCES.ADMIN_APPROVE,
+            reason: "Order approved by admin",
+            changedAt: now,
+          },
+        },
+        $inc: { __v: 1 },
+      },
+      { session, returnDocument: "after" }
+    );
+
+    if (!updated) {
+      throw AppError.conflict(
+        "Order state changed concurrently during approval. Please refresh and retry.",
+        "CONCURRENT_ORDER_MODIFICATION"
+      );
+    }
+
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, order: updated });
+    }
+
+    await createNotification({
+      recipient: order.shopkeeper,
+      title: `Order Approved: ${order.orderReference}`,
+      message: `Your order ${order.orderReference} has been approved by admin.`,
+      type: NOTIFICATION_TYPES.ORDER_APPROVED,
+      relatedEntityType: "Order",
+      relatedEntityId: order._id,
+      session,
+      throwOnError: true,
+    });
+
+    await recordAuditLog({
+      userId: actingUser._id,
+      action: "ORDER_APPROVED",
+      module: "ORDERS",
+      entityType: "Order",
+      entityId: order._id,
+      description: `Admin approved order ${order.orderReference} (${order.totalBaseEggs} eggs remain reserved)`,
+      metadata: {
+        orderReference: order.orderReference,
+        shopId: order.shop.toString(),
+        adminNotes: cleanedNotes,
+      },
+      ipAddress,
+      session,
+      throwOnError: true,
+    });
+
+    const populated = await loadPopulatedAdminOrder(order._id, session);
+    return serializeAdminOrder(populated, { now });
+  });
+
+  if (overdueDetectedInTx) {
+    await expireOrderById({
+      orderId,
+      actingUserId: actingUser._id,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      ipAddress,
+    });
+    throw AppError.conflict(
+      "Pending order has expired after 24 hours and reserved stock has been released",
+      "ORDER_EXPIRED"
+    );
+  }
+
+  return approvedOrder;
+};
+
+export const rejectAdminOrder = async ({
+  orderId,
+  actingUser,
+  rejectionReason,
+  adminNotes = "",
+  ipAddress = null,
+  beforeCommitHook = null,
+}) => {
+  const precheck = await Order.findById(orderId)
+    .select("orderStatus reviewDeadline")
+    .lean();
+
+  if (!precheck) {
+    throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+  }
+
+  const nowPre = new Date();
+  if (
+    precheck.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    precheck.reviewDeadline &&
+    new Date(precheck.reviewDeadline).getTime() <= nowPre.getTime()
+  ) {
+    await expireOrderById({
+      orderId: precheck._id,
+      actingUserId: actingUser._id,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      ipAddress,
+      now: nowPre,
+    });
+    throw AppError.conflict(
+      "Pending order has expired after 24 hours and reserved stock has been released",
+      "ORDER_EXPIRED"
+    );
+  }
+
+  const cleanedReason = rejectionReason.trim();
+  const cleanedNotes = (adminNotes || "").trim();
+  let overdueDetectedInTx = false;
+
+  const rejectedOrder = await runTransaction(async (session) => {
+    const order = await Order.findById(orderId).session(session);
+    if (!order) {
+      throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+    }
+
+    const now = new Date();
+    if (
+      order.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+      order.reviewDeadline &&
+      order.reviewDeadline.getTime() <= now.getTime()
+    ) {
+      overdueDetectedInTx = true;
+      return null;
+    }
+
+    if (!canTransitionOrderStatus(order.orderStatus, ORDER_STATUSES.REJECTED)) {
+      throw AppError.conflict(
+        `Order cannot be rejected while in ${order.orderStatus} status`,
+        "INVALID_STATUS_TRANSITION"
+      );
+    }
+
+    const updated = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        orderStatus: ORDER_STATUSES.PENDING_REVIEW,
+        reservationStatus: ORDER_RESERVATION_STATUSES.RESERVED,
+        reviewDeadline: { $gt: now },
+        __v: order.__v,
+      },
+      {
+        $set: {
+          orderStatus: ORDER_STATUSES.REJECTED,
+          reservationStatus: ORDER_RESERVATION_STATUSES.RELEASED,
+          rejectedAt: now,
+          reviewedBy: actingUser._id,
+          rejectionReason: cleanedReason,
+          adminNotes: cleanedNotes,
+          lastUpdatedBy: actingUser._id,
+          "reservationMetadata.releasedAt": now,
+          "reservationMetadata.releaseReason": cleanedReason,
+        },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUSES.REJECTED,
+            previousStatus: ORDER_STATUSES.PENDING_REVIEW,
+            changedBy: actingUser._id,
+            changedByRole: actingUser.role,
+            source: ORDER_MUTATION_SOURCES.ADMIN_REJECT,
+            reason: cleanedReason,
+            changedAt: now,
+          },
+        },
+        $inc: { __v: 1 },
+      },
+      { session, returnDocument: "after" }
+    );
+
+    if (!updated) {
+      throw AppError.conflict(
+        "Order state changed concurrently during rejection. Please refresh and retry.",
+        "CONCURRENT_ORDER_MODIFICATION"
+      );
+    }
+
+    await releaseStockForOrder({
+      orderItems: order.items,
+      orderId: order._id,
+      orderReference: order.orderReference,
+      movementType: INVENTORY_MOVEMENT_TYPES.ORDER_REJECTION_RELEASE,
+      reason: `Admin rejected order ${order.orderReference}: ${cleanedReason}`,
+      actingUserId: actingUser._id,
+      session,
+    });
+
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, order: updated });
+    }
+
+    await createNotification({
+      recipient: order.shopkeeper,
+      title: `Order Rejected: ${order.orderReference}`,
+      message: `Your order ${order.orderReference} was rejected: ${cleanedReason}`,
+      type: NOTIFICATION_TYPES.ORDER_REJECTED,
+      relatedEntityType: "Order",
+      relatedEntityId: order._id,
+      session,
+      throwOnError: true,
+    });
+
+    await recordAuditLog({
+      userId: actingUser._id,
+      action: "ORDER_REJECTED",
+      module: "ORDERS",
+      entityType: "Order",
+      entityId: order._id,
+      description: `Admin rejected order ${order.orderReference}; released ${order.totalBaseEggs} reserved eggs`,
+      metadata: {
+        orderReference: order.orderReference,
+        shopId: order.shop.toString(),
+        rejectionReason: cleanedReason,
+        adminNotes: cleanedNotes,
+        releasedBaseEggs: order.totalBaseEggs,
+      },
+      ipAddress,
+      session,
+      throwOnError: true,
+    });
+
+    const populated = await loadPopulatedAdminOrder(order._id, session);
+    return serializeAdminOrder(populated, { now });
+  });
+
+  if (overdueDetectedInTx) {
+    await expireOrderById({
+      orderId,
+      actingUserId: actingUser._id,
+      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+      ipAddress,
+    });
+    throw AppError.conflict(
+      "Pending order has expired after 24 hours and reserved stock has been released",
+      "ORDER_EXPIRED"
+    );
+  }
+
+  return rejectedOrder;
+};

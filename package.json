@@ -9,6 +9,8 @@
     "dev": "nodemon --watch src --watch .env -e js,mjs,cjs,json,env src/server.js",
     "seed": "node src/seeders/seed.js",
     "migrate:phase10": "node src/migrations/phase10ShopOwnershipIndexes.js",
+    "migrate:phase11:catalog": "node src/migrations/phase11OrderCatalogIndexes.js",
+    "migrate:phase11:orders": "node src/migrations/phase11OrderIndexes.js",
     "test": "node --test"
   },
   "dependencies": {
