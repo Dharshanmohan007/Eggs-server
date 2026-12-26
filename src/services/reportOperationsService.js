@@ -7,9 +7,12 @@ import {
 } from "../constants/delivery.js";
 import {
   INVENTORY_MOVEMENT_TYPES,
+  PHYSICAL_STOCK_MOVEMENT_TYPES,
+  RESERVATION_MOVEMENT_TYPES,
   WRITE_OFF_MOVEMENT_TYPES,
 } from "../constants/inventory.js";
 import {
+  classifyMovementReportCategory,
   DISCREPANCY_FILTER_TYPES,
   MOVEMENT_REPORT_CATEGORIES,
 } from "../constants/reports.js";
@@ -146,9 +149,7 @@ export const getInventoryReport = async (
 
   const movementSummary = movementAgg.map((m) => ({
     movementType: m._id,
-    category: WRITE_OFF_MOVEMENT_TYPES.includes(m._id)
-      ? MOVEMENT_REPORT_CATEGORIES.WRITE_OFF
-      : MOVEMENT_REPORT_CATEGORIES.STOCK_MUTATING,
+    category: classifyMovementReportCategory(m._id),
     eventCount: m.eventCount,
     totalBaseDelta: m.totalBaseDelta,
     totalAffectedEggs: m.totalAffectedEggs,
@@ -205,27 +206,51 @@ export const getInventoryMovementsReport = async (
   { unpaginatedLimit = null } = {}
 ) => {
   const range = buildDateWindowFromQuery(query);
-  const { inventoryItemId, movementType, movementCategory, actorId, search } =
-    query;
+  const {
+    inventoryItemId,
+    movementType,
+    movementCategory,
+    actorId,
+    orderReference,
+    search,
+  } = query;
 
   const match = {
     createdAt: { $gte: range.startUtc, $lt: range.endUtc },
   };
   if (inventoryItemId) match.inventoryItem = toObjectId(inventoryItemId);
   if (actorId) match.performedBy = toObjectId(actorId);
+  if (orderReference) {
+    match.orderReference = new RegExp(
+      `^${escapeRegex(orderReference.trim())}$`,
+      "i"
+    );
+  }
 
-  if (movementType) {
-    match.movementType = movementType;
-  } else if (movementCategory === MOVEMENT_REPORT_CATEGORIES.WRITE_OFF) {
-    match.movementType = { $in: WRITE_OFF_MOVEMENT_TYPES };
+  let allowedTypesByCategory = null;
+  if (movementCategory === MOVEMENT_REPORT_CATEGORIES.WRITE_OFF) {
+    allowedTypesByCategory = WRITE_OFF_MOVEMENT_TYPES;
+  } else if (movementCategory === MOVEMENT_REPORT_CATEGORIES.RESERVATION) {
+    allowedTypesByCategory = RESERVATION_MOVEMENT_TYPES;
   } else if (movementCategory === MOVEMENT_REPORT_CATEGORIES.STOCK_MUTATING) {
-    match.movementType = { $nin: WRITE_OFF_MOVEMENT_TYPES };
+    allowedTypesByCategory = PHYSICAL_STOCK_MOVEMENT_TYPES;
+  }
+
+  if (movementType && allowedTypesByCategory) {
+    match.movementType = allowedTypesByCategory.includes(movementType)
+      ? movementType
+      : { $in: [] };
+  } else if (movementType) {
+    match.movementType = movementType;
+  } else if (allowedTypesByCategory) {
+    match.movementType = { $in: allowedTypesByCategory };
   }
 
   if (search) {
     const regex = new RegExp(escapeRegex(search.trim()), "i");
     match.$or = [
       { deliveryReference: regex },
+      { orderReference: regex },
       { reason: regex },
       { operationKey: regex },
       { "itemSnapshot.itemName": regex },
@@ -271,12 +296,19 @@ export const getInventoryMovementsReport = async (
   ]);
 
   let stockMutatingCount = 0;
+  let reservationCount = 0;
   let writeOffCount = 0;
+  let unknownCount = 0;
   for (const b of categoryBreakdown) {
-    if (WRITE_OFF_MOVEMENT_TYPES.includes(b._id)) {
+    const cat = classifyMovementReportCategory(b._id);
+    if (cat === MOVEMENT_REPORT_CATEGORIES.WRITE_OFF) {
       writeOffCount += b.count;
-    } else {
+    } else if (cat === MOVEMENT_REPORT_CATEGORIES.RESERVATION) {
+      reservationCount += b.count;
+    } else if (cat === MOVEMENT_REPORT_CATEGORIES.STOCK_MUTATING) {
       stockMutatingCount += b.count;
+    } else {
+      unknownCount += b.count;
     }
   }
 
@@ -288,20 +320,30 @@ export const getInventoryMovementsReport = async (
       endDate: range.endDate,
     },
     summary: {
-      totalMovements: stockMutatingCount + writeOffCount,
+      totalMovements:
+        stockMutatingCount + reservationCount + writeOffCount + unknownCount,
       stockMutatingCount,
+      reservationCount,
       writeOffCount,
-      byType: categoryBreakdown,
+      unknownCount,
+      byType: categoryBreakdown.map((b) => ({
+        ...b,
+        category: classifyMovementReportCategory(b._id),
+      })),
     },
     rows: rows.map((m) => {
-      const isWriteOff = WRITE_OFF_MOVEMENT_TYPES.includes(m.movementType);
+      const category = classifyMovementReportCategory(m.movementType);
+      const isWriteOff = category === MOVEMENT_REPORT_CATEGORIES.WRITE_OFF;
+      const isReservation = category === MOVEMENT_REPORT_CATEGORIES.RESERVATION;
+      const affectsTotalPhysicalStock =
+        category === MOVEMENT_REPORT_CATEGORIES.STOCK_MUTATING;
       return {
         movementId: m._id.toString(),
         movementType: m.movementType,
-        movementCategory: isWriteOff
-          ? MOVEMENT_REPORT_CATEGORIES.WRITE_OFF
-          : MOVEMENT_REPORT_CATEGORIES.STOCK_MUTATING,
+        movementCategory: category,
         isZeroDeltaWriteOff: isWriteOff,
+        isReservationMovement: isReservation,
+        affectsTotalPhysicalStock,
         adjustmentDirection: m.adjustmentDirection,
         inventoryItemId: m.inventoryItem?._id?.toString?.() || null,
         itemName:
@@ -318,6 +360,7 @@ export const getInventoryMovementsReport = async (
         affectedBaseEggs:
           m.affectedBaseEggs ?? Math.abs(m.baseQuantityDelta || 0),
         deliveryReference: m.deliveryReference || null,
+        orderReference: m.orderReference || null,
         referenceType: m.referenceType,
         actorName: m.performedBy?.fullName || "System",
         actorRole: m.performedBy?.role || "",

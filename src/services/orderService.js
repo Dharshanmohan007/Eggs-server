@@ -8,6 +8,7 @@ import {
   ORDER_PENDING_EXPIRY_MS,
   ORDER_RESERVATION_STATUSES,
   ORDER_STATUSES,
+  OVERDUE_PENDING_EXPIRY_STATUS,
 } from "../constants/order.js";
 import Cart from "../models/Cart.js";
 import {
@@ -30,6 +31,8 @@ import { createNotification, notifyActiveAdmins } from "./notificationService.js
 import {
   expireOrderById,
   expireOverduePendingOrders,
+  isRecoverableExpiryError,
+  recordExpiryFailureMetadata,
 } from "./orderExpiryService.js";
 
 const computeCheckoutFingerprint = ({
@@ -84,9 +87,15 @@ export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
   const reviewDeadlineMs = plain.reviewDeadline
     ? new Date(plain.reviewDeadline).getTime()
     : 0;
-  const canCancel =
+  const isOverduePending =
     plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
-    reviewDeadlineMs > now.getTime();
+    Boolean(plain.reviewDeadline) &&
+    reviewDeadlineMs <= now.getTime();
+  const isActionablePending =
+    plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW && !isOverduePending;
+  const effectiveStatus = isOverduePending
+    ? OVERDUE_PENDING_EXPIRY_STATUS
+    : plain.orderStatus;
 
   return {
     id: plain._id.toString(),
@@ -107,8 +116,11 @@ export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
     totalPaise: plain.totalPaise,
     priceChecksum: plain.priceChecksum,
     orderStatus: plain.orderStatus,
+    effectiveStatus,
     reservationStatus: plain.reservationStatus,
-    canCancel,
+    isOverduePending,
+    isActionablePending,
+    canCancel: isActionablePending,
     notes: plain.notes ?? "",
     submittedAt: plain.submittedAt,
     reviewDeadline: plain.reviewDeadline,
@@ -135,6 +147,15 @@ export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
   const reviewDeadlineMs = plain.reviewDeadline
     ? new Date(plain.reviewDeadline).getTime()
     : 0;
+  const isOverduePending =
+    plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
+    Boolean(plain.reviewDeadline) &&
+    reviewDeadlineMs <= now.getTime();
+  const isActionablePending =
+    plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW && !isOverduePending;
+  const effectiveStatus = isOverduePending
+    ? OVERDUE_PENDING_EXPIRY_STATUS
+    : plain.orderStatus;
 
   return {
     id: plain._id.toString(),
@@ -167,10 +188,18 @@ export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
     totalPaise: plain.totalPaise,
     priceChecksum: plain.priceChecksum,
     orderStatus: plain.orderStatus,
+    effectiveStatus,
     reservationStatus: plain.reservationStatus,
-    isOverduePending:
-      plain.orderStatus === ORDER_STATUSES.PENDING_REVIEW &&
-      reviewDeadlineMs <= now.getTime(),
+    isOverduePending,
+    isActionablePending,
+    expiryMetadata: plain.expiryMetadata || {
+      attemptCount: 0,
+      lastAttemptAt: null,
+      lastFailureAt: null,
+      nextRetryAt: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+    },
     notes: plain.notes ?? "",
     adminNotes: plain.adminNotes ?? "",
     rejectionReason: plain.rejectionReason ?? "",
@@ -186,6 +215,15 @@ export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
     submittedAt: plain.submittedAt,
     reviewDeadline: plain.reviewDeadline,
     approvedAt: plain.approvedAt ?? null,
+    linkedDelivery:
+      plain.linkedDelivery?._id?.toString?.() ||
+      plain.linkedDelivery?.toString?.() ||
+      null,
+    linkedDeliveryReference: plain.linkedDeliveryReference ?? null,
+    deliveryCreatedAt: plain.deliveryCreatedAt ?? null,
+    dispatchedAt: plain.dispatchedAt ?? null,
+    completedAt: plain.completedAt ?? null,
+    fulfillmentSummary: plain.fulfillmentSummary || null,
     rejectedAt: plain.rejectedAt ?? null,
     cancelledAt: plain.cancelledAt ?? null,
     expiredAt: plain.expiredAt ?? null,
@@ -208,7 +246,7 @@ export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
   };
 };
 
-const loadPopulatedAdminOrder = async (orderId, session = null) => {
+export const loadPopulatedAdminOrder = async (orderId, session = null) => {
   const query = Order.findById(orderId)
     .populate("shop", "shopName ownerName phone city status")
     .populate("shopkeeper", "fullName email phone")
@@ -553,6 +591,23 @@ export const checkoutCart = async ({
   }
 };
 
+const applyOrderListStatusFilter = (filter, status, now = new Date()) => {
+  if (!status) {
+    return;
+  }
+  if (status === ORDER_STATUSES.PENDING_REVIEW) {
+    filter.orderStatus = ORDER_STATUSES.PENDING_REVIEW;
+    filter.reviewDeadline = { $gt: now };
+    return;
+  }
+  if (status === OVERDUE_PENDING_EXPIRY_STATUS) {
+    filter.orderStatus = ORDER_STATUSES.PENDING_REVIEW;
+    filter.reviewDeadline = { $lte: now };
+    return;
+  }
+  filter.orderStatus = status;
+};
+
 export const listShopkeeperOrders = async ({ linkedShop, query = {} }) => {
   const { status, search, page = 1, limit = 20 } = query;
 
@@ -562,10 +617,9 @@ export const listShopkeeperOrders = async ({ linkedShop, query = {} }) => {
     source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
   });
 
+  const queryNow = new Date();
   const filter = { shop: linkedShop._id };
-  if (status) {
-    filter.orderStatus = status;
-  }
+  applyOrderListStatusFilter(filter, status, queryNow);
   if (search) {
     const regex = new RegExp(escapeRegex(search.trim()), "i");
     filter.$or = [
@@ -586,7 +640,7 @@ export const listShopkeeperOrders = async ({ linkedShop, query = {} }) => {
   ]);
 
   return {
-    orders: docs.map((doc) => serializeShopkeeperOrder(doc)),
+    orders: docs.map((doc) => serializeShopkeeperOrder(doc, { now: queryNow })),
     pagination: {
       page,
       limit,
@@ -615,15 +669,30 @@ export const getShopkeeperOrderById = async ({ linkedShop, orderId }) => {
     order.reviewDeadline &&
     new Date(order.reviewDeadline).getTime() <= now.getTime()
   ) {
-    await expireOrderById({
-      orderId: order._id,
-      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
-      now,
-    });
+    try {
+      await expireOrderById({
+        orderId: order._id,
+        source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+        now,
+      });
+    } catch (error) {
+      if (!isRecoverableExpiryError(error)) {
+        throw error;
+      }
+      await recordExpiryFailureMetadata({
+        orderId: order._id,
+        error,
+        now,
+      });
+    }
+
     order = await Order.findById(order._id).lean();
+    if (!order) {
+      throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+    }
   }
 
-  return serializeShopkeeperOrder(order);
+  return serializeShopkeeperOrder(order, { now: new Date() });
 };
 
 export const cancelShopkeeperOrder = async ({
@@ -834,10 +903,9 @@ export const listAdminOrders = async ({ query = {} }) => {
     source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
   });
 
+  const queryNow = new Date();
   const filter = {};
-  if (status) {
-    filter.orderStatus = status;
-  }
+  applyOrderListStatusFilter(filter, status, queryNow);
   if (shopId) {
     filter.shop = shopId;
   }
@@ -865,7 +933,7 @@ export const listAdminOrders = async ({ query = {} }) => {
   ]);
 
   return {
-    orders: docs.map((doc) => serializeAdminOrder(doc)),
+    orders: docs.map((doc) => serializeAdminOrder(doc, { now: queryNow })),
     pagination: {
       page,
       limit,
@@ -887,15 +955,30 @@ export const getAdminOrderById = async ({ orderId }) => {
     doc.reviewDeadline &&
     new Date(doc.reviewDeadline).getTime() <= now.getTime()
   ) {
-    await expireOrderById({
-      orderId: doc._id,
-      source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
-      now,
-    });
+    try {
+      await expireOrderById({
+        orderId: doc._id,
+        source: ORDER_MUTATION_SOURCES.LAZY_READ_EXPIRY,
+        now,
+      });
+    } catch (error) {
+      if (!isRecoverableExpiryError(error)) {
+        throw error;
+      }
+      await recordExpiryFailureMetadata({
+        orderId: doc._id,
+        error,
+        now,
+      });
+    }
+
     doc = await loadPopulatedAdminOrder(orderId);
+    if (!doc) {
+      throw AppError.notFound("Order not found", "ORDER_NOT_FOUND");
+    }
   }
 
-  return serializeAdminOrder(doc);
+  return serializeAdminOrder(doc, { now: new Date() });
 };
 
 export const approveAdminOrder = async ({

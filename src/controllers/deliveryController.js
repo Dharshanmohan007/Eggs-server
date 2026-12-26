@@ -108,8 +108,9 @@ export const rejectAssignment = asyncHandler(async (req, res) => {
     ipAddress: req.ip || null,
   });
   return sendSuccess(res, {
-    message:
-      "Delivery assignment rejected and reserved inventory has been released",
+    message: delivery.sourceOrder
+      ? "Delivery assignment rejected; reserved order inventory remains held for reassignment"
+      : "Delivery assignment rejected and reserved inventory has been released",
     data: { delivery },
   });
 });
@@ -124,7 +125,9 @@ export const reassignDeliveryController = asyncHandler(async (req, res) => {
     ipAddress: req.ip || null,
   });
   return sendSuccess(res, {
-    message: "Delivery reassigned and inventory reserved successfully",
+    message: delivery.sourceOrder
+      ? "Order delivery reassigned and existing inventory reservation preserved"
+      : "Delivery reassigned and inventory reserved successfully",
     data: { delivery },
   });
 });
@@ -137,7 +140,9 @@ export const cancelDeliveryController = asyncHandler(async (req, res) => {
     ipAddress: req.ip || null,
   });
   return sendSuccess(res, {
-    message: "Delivery cancelled and reserved inventory released",
+    message: delivery.sourceOrder
+      ? "Order-originated delivery and linked order cancelled; reserved inventory released"
+      : "Delivery cancelled and reserved inventory released",
     data: { delivery },
   });
 });
@@ -161,7 +166,9 @@ export const expireSingleDeliveryController = asyncHandler(async (req, res) => {
   }
 
   return sendSuccess(res, {
-    message: "Expired delivery assignment processed and stock released",
+    message: outcome.delivery?.sourceOrder
+      ? "Expired order delivery assignment processed; reserved inventory remains held for reassignment"
+      : "Expired delivery assignment processed and stock released",
     data: { delivery: outcome.delivery },
   });
 });

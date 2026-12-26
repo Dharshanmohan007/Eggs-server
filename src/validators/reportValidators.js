@@ -209,6 +209,7 @@ export const inventoryMovementsReportQuerySchema = z
       .optional()
       .default(MOVEMENT_REPORT_CATEGORIES.ALL),
     actorId: objectIdSchema("actor user ID").optional(),
+    orderReference: z.string().trim().max(40).optional(),
     search: z.string().trim().max(100).optional(),
     ...paginationAndSort(["createdAt", "movementType", "baseQuantityDelta"], "createdAt"),
   })

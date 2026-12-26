@@ -243,6 +243,7 @@ const REPORT_EXPORT_SPECS = {
       { header: "Stock Delta", key: "baseQuantityDelta", width: 14, type: "int" },
       { header: "Affected Eggs", key: "affectedBaseEggs", width: 14, type: "int" },
       { header: "Related Delivery", key: "deliveryReference", width: 18, type: "text" },
+      { header: "Related Order", key: "orderReference", width: 18, type: "text" },
       { header: "Actor", key: "actorName", width: 20, type: "text" },
       { header: "Reason", key: "reason", width: 34, type: "text" },
       { header: "Operation Key", key: "operationKey", width: 36, type: "text" },

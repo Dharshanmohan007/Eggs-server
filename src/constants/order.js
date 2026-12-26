@@ -1,6 +1,9 @@
 export const ORDER_STATUSES = Object.freeze({
   PENDING_REVIEW: "PENDING_REVIEW",
   APPROVED: "APPROVED",
+  DELIVERY_CREATED: "DELIVERY_CREATED",
+  DISPATCHED: "DISPATCHED",
+  COMPLETED: "COMPLETED",
   REJECTED: "REJECTED",
   CANCELLED: "CANCELLED",
   EXPIRED: "EXPIRED",
@@ -8,13 +11,32 @@ export const ORDER_STATUSES = Object.freeze({
 
 export const ORDER_STATUS_LIST = Object.freeze(Object.values(ORDER_STATUSES));
 
+export const OVERDUE_PENDING_EXPIRY_STATUS = "OVERDUE_PENDING_EXPIRY";
+
+export const ORDER_LIST_FILTER_STATUS_LIST = Object.freeze([
+  ...ORDER_STATUS_LIST,
+  OVERDUE_PENDING_EXPIRY_STATUS,
+]);
+
 export const ORDER_RESERVATION_STATUSES = Object.freeze({
   RESERVED: "RESERVED",
+  TRANSFERRED_TO_DELIVERY: "TRANSFERRED_TO_DELIVERY",
+  DISPATCHED: "DISPATCHED",
   RELEASED: "RELEASED",
 });
 
 export const ORDER_RESERVATION_STATUS_LIST = Object.freeze(
   Object.values(ORDER_RESERVATION_STATUSES)
+);
+
+export const ORDER_FULFILLMENT_OUTCOMES = Object.freeze({
+  FULL: "FULL",
+  PARTIAL: "PARTIAL",
+  FAILED_DELIVERY: "FAILED_DELIVERY",
+});
+
+export const ORDER_FULFILLMENT_OUTCOME_LIST = Object.freeze(
+  Object.values(ORDER_FULFILLMENT_OUTCOMES)
 );
 
 export const ORDER_TRANSITIONS = Object.freeze({
@@ -24,10 +46,33 @@ export const ORDER_TRANSITIONS = Object.freeze({
     ORDER_STATUSES.CANCELLED,
     ORDER_STATUSES.EXPIRED,
   ]),
-  [ORDER_STATUSES.APPROVED]: Object.freeze([]),
+  [ORDER_STATUSES.APPROVED]: Object.freeze([
+    ORDER_STATUSES.DELIVERY_CREATED,
+  ]),
+  [ORDER_STATUSES.DELIVERY_CREATED]: Object.freeze([
+    ORDER_STATUSES.DISPATCHED,
+    ORDER_STATUSES.CANCELLED,
+  ]),
+  [ORDER_STATUSES.DISPATCHED]: Object.freeze([
+    ORDER_STATUSES.COMPLETED,
+  ]),
+  [ORDER_STATUSES.COMPLETED]: Object.freeze([]),
   [ORDER_STATUSES.REJECTED]: Object.freeze([]),
   [ORDER_STATUSES.CANCELLED]: Object.freeze([]),
   [ORDER_STATUSES.EXPIRED]: Object.freeze([]),
+});
+
+export const ORDER_RESERVATION_TRANSITIONS = Object.freeze({
+  [ORDER_RESERVATION_STATUSES.RESERVED]: Object.freeze([
+    ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+    ORDER_RESERVATION_STATUSES.RELEASED,
+  ]),
+  [ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY]: Object.freeze([
+    ORDER_RESERVATION_STATUSES.DISPATCHED,
+    ORDER_RESERVATION_STATUSES.RELEASED,
+  ]),
+  [ORDER_RESERVATION_STATUSES.DISPATCHED]: Object.freeze([]),
+  [ORDER_RESERVATION_STATUSES.RELEASED]: Object.freeze([]),
 });
 
 export const canTransitionOrderStatus = (fromStatus, toStatus) => {
@@ -38,9 +83,21 @@ export const canTransitionOrderStatus = (fromStatus, toStatus) => {
   return allowedTargets.includes(toStatus);
 };
 
+export const canTransitionOrderReservationStatus = (fromStatus, toStatus) => {
+  const allowedTargets = ORDER_RESERVATION_TRANSITIONS[fromStatus];
+  if (!Array.isArray(allowedTargets)) {
+    return false;
+  }
+  return allowedTargets.includes(toStatus);
+};
+
 export const ORDER_PENDING_EXPIRY_HOURS = 24;
 export const ORDER_PENDING_EXPIRY_MS =
   ORDER_PENDING_EXPIRY_HOURS * 60 * 60 * 1000;
+
+export const ORDER_EXPIRY_BASE_RETRY_DELAY_MS = 5 * 60 * 1000;
+export const ORDER_EXPIRY_MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
+export const ORDER_EXPIRY_HARD_MAX_SCAN = 100;
 
 export const ORDER_MUTATION_SOURCES = Object.freeze({
   CHECKOUT: "CHECKOUT",
@@ -49,4 +106,8 @@ export const ORDER_MUTATION_SOURCES = Object.freeze({
   ADMIN_REJECT: "ADMIN_REJECT",
   EXPIRY_SWEEP: "EXPIRY_SWEEP",
   LAZY_READ_EXPIRY: "LAZY_READ_EXPIRY",
+  DELIVERY_CREATED: "DELIVERY_CREATED",
+  DELIVERY_DISPATCHED: "DELIVERY_DISPATCHED",
+  DELIVERY_COMPLETED: "DELIVERY_COMPLETED",
+  DELIVERY_CANCELLED: "DELIVERY_CANCELLED",
 });

@@ -17,6 +17,10 @@ import {
   RESERVATION_STATUSES,
   RETURN_STATUSES,
 } from "../constants/delivery.js";
+import {
+  ORDER_RESERVATION_STATUSES,
+  ORDER_STATUSES,
+} from "../constants/order.js";
 import { generateDeliveryReference } from "../models/Counter.js";
 import Delivery from "../models/Delivery.js";
 import Shop, { SHOP_STATUSES } from "../models/Shop.js";
@@ -33,8 +37,13 @@ import {
   runTransaction,
 } from "./inventoryService.js";
 import { createNotification, notifyActiveAdmins } from "./notificationService.js";
+import {
+  syncOrderOnDeliveryCancelledTx,
+  syncOrderOnDeliveryDispatchedTx,
+  verifyLinkedOrderForDeliveryTx,
+} from "./orderDeliverySyncService.js";
 
-const getAssignmentExpiryMinutes = () => {
+export const getAssignmentExpiryMinutes = () => {
   const raw = process.env.ASSIGNMENT_EXPIRY_MINUTES;
   if (raw !== undefined) {
     const parsed = Number(raw);
@@ -45,7 +54,7 @@ const getAssignmentExpiryMinutes = () => {
   return env.ASSIGNMENT_EXPIRY_MINUTES;
 };
 
-const computeAssignmentExpiryDate = (now = new Date()) =>
+export const computeAssignmentExpiryDate = (now = new Date()) =>
   new Date(now.getTime() + getAssignmentExpiryMinutes() * 60 * 1000);
 
 const serializeUserRef = (user) => {
@@ -184,6 +193,7 @@ export const serializeDelivery = (doc, { now = new Date() } = {}) => {
     deliveryInstructions: plain.deliveryInstructions ?? "",
     adminNotes: plain.adminNotes ?? "",
     sourceOrder: plain.sourceOrder?.toString?.() || null,
+    sourceOrderReference: plain.sourceOrderReference ?? null,
     assignmentHistory: (plain.assignmentHistory || []).map((entry) => ({
       cycle: entry.cycle,
       deliveryPersonnel: serializeUserRef(entry.deliveryPersonnel),
@@ -219,7 +229,7 @@ const populateDeliveryQuery = (query) =>
     .populate("assignmentHistory.deliveryPersonnel", "fullName email phone")
     .populate("assignmentHistory.assignedBy", "fullName email role");
 
-const loadPopulatedDelivery = async (deliveryId, session = null) => {
+export const loadPopulatedDelivery = async (deliveryId, session = null) => {
   const query = Delivery.findById(deliveryId);
   if (session) query.session(session);
   return populateDeliveryQuery(query).lean();
@@ -242,7 +252,7 @@ const restoreDriverAvailabilityIfAssigned = async ({
   );
 };
 
-const verifyAndClaimEligibleDriver = async ({ driverId, session }) => {
+export const verifyAndClaimEligibleDriver = async ({ driverId, session }) => {
   const candidate = await User.findById(driverId).session(session);
   if (!candidate) {
     throw AppError.notFound(
@@ -680,6 +690,7 @@ export const expireDeliveryAssignmentById = async ({
   actingUserId = null,
   source = "EXPIRY_HANDLER",
   ipAddress = null,
+  beforeCommitHook = null,
 }) => {
   return runTransaction(async (session) => {
     const now = new Date();
@@ -699,10 +710,15 @@ export const expireDeliveryAssignmentById = async ({
       return { expired: false, reason: "NOT_OVERDUE" };
     }
 
+    const isOrderOriginated = Boolean(delivery.sourceOrder);
+    const targetDeliveryStatus = isOrderOriginated
+      ? DELIVERY_STATUSES.RESERVED
+      : DELIVERY_STATUSES.CREATED;
+
     if (
       !canTransitionDeliveryStatus(
         delivery.deliveryStatus,
-        DELIVERY_STATUSES.CREATED
+        targetDeliveryStatus
       ) ||
       !canTransitionAssignmentStatus(
         delivery.assignmentStatus,
@@ -726,10 +742,125 @@ export const expireDeliveryAssignmentById = async ({
       "Assignment acceptance window expired"
     );
 
+    if (isOrderOriginated) {
+      if (
+        delivery.dispatchedAt ||
+        delivery.reservationStatus !== RESERVATION_STATUSES.RESERVED
+      ) {
+        throw AppError.conflict(
+          "Order-originated delivery cannot expire without an active pre-dispatch reservation",
+          "INVALID_STATUS_TRANSITION"
+        );
+      }
+
+      const linkedOrder = await verifyLinkedOrderForDeliveryTx({
+        delivery,
+        expectedOrderStatus: ORDER_STATUSES.DELIVERY_CREATED,
+        expectedOrderReservationStatus:
+          ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+        session,
+      });
+
+      const updatedDelivery = await Delivery.findOneAndUpdate(
+        {
+          _id: delivery._id,
+          deliveryStatus: DELIVERY_STATUSES.ASSIGNED,
+          assignmentStatus: ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE,
+          assignmentCycle: delivery.assignmentCycle,
+          expiredNotifiedAt: null,
+          __v: delivery.__v,
+        },
+        {
+          $set: {
+            deliveryStatus: DELIVERY_STATUSES.RESERVED,
+            assignmentStatus: ASSIGNMENT_STATUSES.EXPIRED,
+            reservationStatus: RESERVATION_STATUSES.RESERVED,
+            assignedDeliveryPersonnel: null,
+            assignedAt: null,
+            assignmentExpiresAt: null,
+            expiredAt: now,
+            expiredNotifiedAt: now,
+            lastUpdatedBy: effectiveActorId,
+            assignmentHistory: updatedHistory,
+          },
+          $inc: { __v: 1 },
+        },
+        { session, returnDocument: "after" }
+      );
+
+      if (!updatedDelivery) {
+        return { expired: false, reason: "ALREADY_PROCESSED" };
+      }
+
+      await restoreDriverAvailabilityIfAssigned({
+        driverId: assignedDriverId,
+        session,
+      });
+
+      if (typeof beforeCommitHook === "function") {
+        await beforeCommitHook({
+          session,
+          updatedDelivery,
+          order: linkedOrder,
+        });
+      }
+
+      if (assignedDriverId) {
+        await createNotification({
+          recipient: assignedDriverId,
+          title: `Assignment Expired: ${delivery.deliveryReference}`,
+          message: `Your delivery assignment for ${delivery.shopSnapshot.shopName} expired because it was not accepted in time.`,
+          type: NOTIFICATION_TYPES.DELIVERY_EXPIRED,
+          relatedEntityType: "Delivery",
+          relatedEntityId: delivery._id,
+          session,
+          throwOnError: true,
+        });
+      }
+
+      await notifyActiveAdmins({
+        title: `Order Delivery Assignment Expired: ${delivery.deliveryReference}`,
+        message: `Assignment cycle ${delivery.assignmentCycle} for ${delivery.shopSnapshot.shopName} (order ${linkedOrder.orderReference}) expired. Reserved inventory (${delivery.totalRequestedBaseEggs} eggs) remains held for manual reassignment.`,
+        type: NOTIFICATION_TYPES.DELIVERY_EXPIRED,
+        relatedEntityType: "Delivery",
+        relatedEntityId: delivery._id,
+        session,
+        throwOnError: true,
+      });
+
+      await recordAuditLog({
+        userId: actingUserId || null,
+        action: "DELIVERY_ASSIGNMENT_EXPIRED",
+        module: "DELIVERIES",
+        entityType: "Delivery",
+        entityId: delivery._id,
+        description: `Order delivery ${delivery.deliveryReference} (${linkedOrder.orderReference}) assignment cycle ${delivery.assignmentCycle} expired (${source}); reserved inventory preserved for reassignment`,
+        metadata: {
+          deliveryReference: delivery.deliveryReference,
+          assignmentCycle: delivery.assignmentCycle,
+          previousDeliveryPersonnelId: assignedDriverId,
+          sourceOrder: linkedOrder._id.toString(),
+          orderReference: linkedOrder.orderReference,
+          preservedReservation: true,
+          source,
+        },
+        ipAddress,
+        session,
+        throwOnError: true,
+      });
+
+      const populated = await loadPopulatedDelivery(delivery._id, session);
+      return {
+        expired: true,
+        delivery: serializeDelivery(populated),
+      };
+    }
+
     const updatedDelivery = await Delivery.findOneAndUpdate(
       {
         _id: delivery._id,
         assignmentStatus: ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE,
+        assignmentCycle: delivery.assignmentCycle,
         expiredNotifiedAt: null,
         __v: delivery.__v,
       },
@@ -768,6 +899,10 @@ export const expireDeliveryAssignmentById = async ({
       driverId: assignedDriverId,
       session,
     });
+
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, updatedDelivery });
+    }
 
     if (assignedDriverId) {
       await createNotification({
@@ -902,7 +1037,9 @@ export const acceptDeliveryAssignment = async ({
       ipAddress,
     });
     throw AppError.conflict(
-      "This delivery assignment expired and the stock reservation was released",
+      precheck.sourceOrder
+        ? "This delivery assignment has expired and awaits admin reassignment"
+        : "This delivery assignment expired and the stock reservation was released",
       "ASSIGNMENT_EXPIRED"
     );
   }
@@ -932,7 +1069,17 @@ export const acceptDeliveryAssignment = async ({
       delivery.assignmentExpiresAt &&
       delivery.assignmentExpiresAt.getTime() <= now.getTime()
     ) {
-      return { needsExpiryCleanup: true };
+      return { needsExpiryCleanup: true, isOrderOriginated: Boolean(delivery.sourceOrder) };
+    }
+
+    if (delivery.sourceOrder) {
+      await verifyLinkedOrderForDeliveryTx({
+        delivery,
+        expectedOrderStatus: ORDER_STATUSES.DELIVERY_CREATED,
+        expectedOrderReservationStatus:
+          ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+        session,
+      });
     }
 
     if (
@@ -970,6 +1117,7 @@ export const acceptDeliveryAssignment = async ({
       {
         _id: delivery._id,
         assignedDeliveryPersonnel: actingUser._id,
+        assignmentCycle: delivery.assignmentCycle,
         deliveryStatus: DELIVERY_STATUSES.ASSIGNED,
         assignmentStatus: ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE,
         __v: delivery.__v,
@@ -1032,7 +1180,9 @@ export const acceptDeliveryAssignment = async ({
       ipAddress,
     });
     throw AppError.conflict(
-      "This delivery assignment expired and the stock reservation was released",
+      txResult.isOrderOriginated
+        ? "This delivery assignment has expired and awaits admin reassignment"
+        : "This delivery assignment expired and the stock reservation was released",
       "ASSIGNMENT_EXPIRED"
     );
   }
@@ -1045,6 +1195,8 @@ export const rejectDeliveryAssignment = async ({
   reason,
   actingUser,
   ipAddress = null,
+  expectedCycle = null,
+  beforeCommitHook = null,
 }) => {
   const precheck = await Delivery.findById(deliveryId).lean();
   if (!precheck) {
@@ -1052,6 +1204,13 @@ export const rejectDeliveryAssignment = async ({
   }
 
   assertDriverOwnershipOrForbid(precheck, actingUser._id);
+
+  if (expectedCycle !== null && precheck.assignmentCycle !== expectedCycle) {
+    throw AppError.conflict(
+      "Delivery assignment cycle is stale and can no longer be rejected",
+      "STALE_ASSIGNMENT_CYCLE"
+    );
+  }
 
   if (precheck.assignmentStatus === ASSIGNMENT_STATUSES.EXPIRED) {
     throw AppError.conflict(
@@ -1072,7 +1231,9 @@ export const rejectDeliveryAssignment = async ({
       ipAddress,
     });
     throw AppError.conflict(
-      "This delivery assignment has expired and the stock reservation was released",
+      precheck.sourceOrder
+        ? "This delivery assignment has expired and awaits admin reassignment"
+        : "This delivery assignment has expired and the stock reservation was released",
       "ASSIGNMENT_EXPIRED"
     );
   }
@@ -1096,19 +1257,34 @@ export const rejectDeliveryAssignment = async ({
 
     assertDriverOwnershipOrForbid(delivery, actingUser._id);
 
+    if (expectedCycle !== null && delivery.assignmentCycle !== expectedCycle) {
+      throw AppError.conflict(
+        "Delivery assignment cycle is stale and can no longer be rejected",
+        "STALE_ASSIGNMENT_CYCLE"
+      );
+    }
+
     const now = new Date();
     if (
       delivery.assignmentStatus === ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE &&
       delivery.assignmentExpiresAt &&
       delivery.assignmentExpiresAt.getTime() <= now.getTime()
     ) {
-      return { needsExpiryCleanup: true };
+      return {
+        needsExpiryCleanup: true,
+        isOrderOriginated: Boolean(delivery.sourceOrder),
+      };
     }
+
+    const isOrderOriginated = Boolean(delivery.sourceOrder);
+    const targetDeliveryStatus = isOrderOriginated
+      ? DELIVERY_STATUSES.RESERVED
+      : DELIVERY_STATUSES.CREATED;
 
     if (
       !canTransitionDeliveryStatus(
         delivery.deliveryStatus,
-        DELIVERY_STATUSES.CREATED
+        targetDeliveryStatus
       ) ||
       !canTransitionAssignmentStatus(
         delivery.assignmentStatus,
@@ -1119,6 +1295,114 @@ export const rejectDeliveryAssignment = async ({
         `Cannot reject delivery in current status (${delivery.deliveryStatus} / ${delivery.assignmentStatus})`,
         "INVALID_STATUS_TRANSITION"
       );
+    }
+
+    if (isOrderOriginated) {
+      if (
+        delivery.dispatchedAt ||
+        delivery.reservationStatus !== RESERVATION_STATUSES.RESERVED
+      ) {
+        throw AppError.conflict(
+          "Order-originated delivery cannot be rejected without an active pre-dispatch reservation",
+          "INVALID_STATUS_TRANSITION"
+        );
+      }
+
+      const linkedOrder = await verifyLinkedOrderForDeliveryTx({
+        delivery,
+        expectedOrderStatus: ORDER_STATUSES.DELIVERY_CREATED,
+        expectedOrderReservationStatus:
+          ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+        session,
+      });
+
+      await restoreDriverAvailabilityIfAssigned({
+        driverId: actingUser._id,
+        session,
+      });
+
+      const updatedHistory = updateCycleHistoryOutcome(
+        delivery.assignmentHistory,
+        delivery.assignmentCycle,
+        ASSIGNMENT_HISTORY_OUTCOMES.REJECTED,
+        now,
+        reason
+      );
+
+      const updated = await Delivery.findOneAndUpdate(
+        {
+          _id: delivery._id,
+          assignedDeliveryPersonnel: actingUser._id,
+          assignmentCycle: delivery.assignmentCycle,
+          deliveryStatus: DELIVERY_STATUSES.ASSIGNED,
+          assignmentStatus: ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE,
+          __v: delivery.__v,
+        },
+        {
+          $set: {
+            deliveryStatus: DELIVERY_STATUSES.RESERVED,
+            assignmentStatus: ASSIGNMENT_STATUSES.REJECTED,
+            reservationStatus: RESERVATION_STATUSES.RESERVED,
+            assignedDeliveryPersonnel: null,
+            assignedAt: null,
+            assignmentExpiresAt: null,
+            rejectedAt: now,
+            rejectionReason: reason,
+            lastUpdatedBy: actingUser._id,
+            assignmentHistory: updatedHistory,
+          },
+          $inc: { __v: 1 },
+        },
+        { session, returnDocument: "after" }
+      );
+
+      if (!updated) {
+        throw AppError.conflict(
+          "Delivery state changed concurrently. Please refresh and retry.",
+          "CONCURRENT_DELIVERY_MODIFICATION"
+        );
+      }
+
+      if (typeof beforeCommitHook === "function") {
+        await beforeCommitHook({
+          session,
+          updatedDelivery: updated,
+          order: linkedOrder,
+        });
+      }
+
+      await notifyActiveAdmins({
+        title: `Order Delivery Assignment Rejected: ${delivery.deliveryReference}`,
+        message: `${driver.fullName} rejected order delivery ${delivery.deliveryReference} (${delivery.shopSnapshot.shopName}, order ${linkedOrder.orderReference}). Reason: ${reason}. Reserved stock (${delivery.totalRequestedBaseEggs} eggs) remains held for manual reassignment.`,
+        type: NOTIFICATION_TYPES.DELIVERY_REJECTED,
+        relatedEntityType: "Delivery",
+        relatedEntityId: delivery._id,
+        session,
+        throwOnError: true,
+      });
+
+      await recordAuditLog({
+        userId: actingUser._id,
+        action: "DELIVERY_ASSIGNMENT_REJECTED",
+        module: "DELIVERIES",
+        entityType: "Delivery",
+        entityId: delivery._id,
+        description: `${driver.fullName} rejected order delivery ${delivery.deliveryReference} (${linkedOrder.orderReference}, cycle ${delivery.assignmentCycle}); reserved stock preserved for reassignment`,
+        metadata: {
+          deliveryReference: delivery.deliveryReference,
+          assignmentCycle: delivery.assignmentCycle,
+          reason,
+          sourceOrder: linkedOrder._id.toString(),
+          orderReference: linkedOrder.orderReference,
+          preservedReservation: true,
+        },
+        ipAddress,
+        session,
+        throwOnError: true,
+      });
+
+      const populated = await loadPopulatedDelivery(delivery._id, session);
+      return { delivery: serializeDelivery(populated) };
     }
 
     if (delivery.reservationStatus === RESERVATION_STATUSES.RESERVED) {
@@ -1150,6 +1434,7 @@ export const rejectDeliveryAssignment = async ({
       {
         _id: delivery._id,
         assignedDeliveryPersonnel: actingUser._id,
+        assignmentCycle: delivery.assignmentCycle,
         deliveryStatus: DELIVERY_STATUSES.ASSIGNED,
         assignmentStatus: ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE,
         __v: delivery.__v,
@@ -1174,6 +1459,10 @@ export const rejectDeliveryAssignment = async ({
         "Delivery state changed concurrently. Please refresh and retry.",
         "CONCURRENT_DELIVERY_MODIFICATION"
       );
+    }
+
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, updatedDelivery: updated });
     }
 
     await notifyActiveAdmins({
@@ -1216,7 +1505,9 @@ export const rejectDeliveryAssignment = async ({
       ipAddress,
     });
     throw AppError.conflict(
-      "This delivery assignment has expired and the stock reservation was released",
+      txResult.isOrderOriginated
+        ? "This delivery assignment has expired and awaits admin reassignment"
+        : "This delivery assignment has expired and the stock reservation was released",
       "ASSIGNMENT_EXPIRED"
     );
   }
@@ -1231,6 +1522,7 @@ export const reassignDelivery = async ({
   adminNotes,
   actingUser,
   ipAddress = null,
+  beforeCommitHook = null,
 }) => {
   const precheck = await Delivery.findById(deliveryId).lean();
   if (!precheck) {
@@ -1299,6 +1591,164 @@ export const reassignDelivery = async ({
 
     const now = new Date();
     const previousDriverId = delivery.assignedDeliveryPersonnel;
+
+    if (delivery.sourceOrder) {
+      const linkedOrder = await verifyLinkedOrderForDeliveryTx({
+        delivery,
+        expectedOrderStatus: ORDER_STATUSES.DELIVERY_CREATED,
+        expectedOrderReservationStatus:
+          ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+        session,
+      });
+
+      if (
+        delivery.dispatchedAt ||
+        delivery.deliveryStatus !== DELIVERY_STATUSES.RESERVED ||
+        delivery.reservationStatus !== RESERVATION_STATUSES.RESERVED
+      ) {
+        throw AppError.conflict(
+          `Order delivery in status (${delivery.deliveryStatus} / ${delivery.reservationStatus}) is not eligible for manual reassignment`,
+          "INVALID_STATUS_TRANSITION"
+        );
+      }
+
+      const closedAssignmentStatuses = [
+        ASSIGNMENT_STATUSES.UNASSIGNED,
+        ASSIGNMENT_STATUSES.REJECTED,
+        ASSIGNMENT_STATUSES.EXPIRED,
+      ];
+      const hasOpenAssignment = (delivery.assignmentHistory || []).some(
+        (entry) => entry.outcome === ASSIGNMENT_HISTORY_OUTCOMES.PENDING
+      );
+      if (
+        !closedAssignmentStatuses.includes(delivery.assignmentStatus) ||
+        hasOpenAssignment
+      ) {
+        throw AppError.conflict(
+          "Previous driver assignment must be closed before reassigning this order delivery",
+          "INVALID_STATUS_TRANSITION"
+        );
+      }
+
+      const newDriver = await verifyAndClaimEligibleDriver({
+        driverId: deliveryPersonnelId,
+        session,
+      });
+
+      const newCycle = delivery.assignmentCycle + 1;
+      const expiresAt = computeAssignmentExpiryDate(now);
+      const updatedHistory = [...(delivery.assignmentHistory || [])].map(
+        (entry) =>
+          typeof entry.toObject === "function"
+            ? entry.toObject()
+            : { ...entry }
+      );
+      updatedHistory.push({
+        cycle: newCycle,
+        deliveryPersonnel: newDriver._id,
+        assignedBy: actingUser._id,
+        assignedAt: now,
+        expiresAt,
+        outcome: ASSIGNMENT_HISTORY_OUTCOMES.PENDING,
+        respondedAt: null,
+        reason: null,
+      });
+
+      const updated = await Delivery.findOneAndUpdate(
+        {
+          _id: delivery._id,
+          deliveryStatus: DELIVERY_STATUSES.RESERVED,
+          reservationStatus: RESERVATION_STATUSES.RESERVED,
+          assignmentStatus: { $in: closedAssignmentStatuses },
+          __v: delivery.__v,
+        },
+        {
+          $set: {
+            assignedDeliveryPersonnel: newDriver._id,
+            deliveryStatus: DELIVERY_STATUSES.ASSIGNED,
+            assignmentStatus: ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE,
+            reservationStatus: RESERVATION_STATUSES.RESERVED,
+            assignmentCycle: newCycle,
+            assignedAt: now,
+            assignmentExpiresAt: expiresAt,
+            expiredAt: null,
+            expiredNotifiedAt: null,
+            rejectedAt: null,
+            rejectionReason: null,
+            lastUpdatedBy: actingUser._id,
+            ...(deliveryInstructions !== undefined
+              ? { deliveryInstructions }
+              : {}),
+            ...(adminNotes !== undefined ? { adminNotes } : {}),
+            assignmentHistory: updatedHistory,
+          },
+          $inc: { __v: 1 },
+        },
+        { session, returnDocument: "after" }
+      );
+
+      if (!updated) {
+        throw AppError.conflict(
+          "Delivery changed concurrently during reassignment. Please retry.",
+          "CONCURRENT_DELIVERY_MODIFICATION"
+        );
+      }
+
+      if (typeof beforeCommitHook === "function") {
+        await beforeCommitHook({
+          session,
+          updatedDelivery: updated,
+          order: linkedOrder,
+        });
+      }
+
+      await createNotification({
+        recipient: newDriver._id,
+        title: `Order Delivery Assigned to You: ${delivery.deliveryReference}`,
+        message: `You have been assigned order delivery ${delivery.deliveryReference} for ${delivery.shopSnapshot.shopName} (${delivery.totalRequestedBaseEggs} eggs). Please accept or reject within ${getAssignmentExpiryMinutes()} minutes.`,
+        type: NOTIFICATION_TYPES.DELIVERY_REASSIGNED,
+        relatedEntityType: "Delivery",
+        relatedEntityId: delivery._id,
+        session,
+        throwOnError: true,
+      });
+
+      await notifyActiveAdmins({
+        title: `Order Delivery Reassigned: ${delivery.deliveryReference}`,
+        message: `Order delivery ${delivery.deliveryReference} (${linkedOrder.orderReference}) was manually assigned to ${newDriver.fullName} (cycle ${newCycle}).`,
+        type: NOTIFICATION_TYPES.DELIVERY_REASSIGNED,
+        relatedEntityType: "Delivery",
+        relatedEntityId: delivery._id,
+        session,
+        throwOnError: true,
+      });
+
+      await recordAuditLog({
+        userId: actingUser._id,
+        action: "DELIVERY_REASSIGNED",
+        module: "DELIVERIES",
+        entityType: "Delivery",
+        entityId: delivery._id,
+        description: `Reassigned order delivery ${delivery.deliveryReference} (${linkedOrder.orderReference}) to ${newDriver.fullName} (cycle ${newCycle}; existing reservation preserved)`,
+        metadata: {
+          deliveryReference: delivery.deliveryReference,
+          previousDeliveryPersonnelId: previousDriverId,
+          newDeliveryPersonnelId: newDriver._id,
+          assignmentCycle: newCycle,
+          assignmentExpiresAt: expiresAt,
+          sourceOrder: linkedOrder._id.toString(),
+          orderReference: linkedOrder.orderReference,
+          preservedReservation: true,
+        },
+        ipAddress,
+        session,
+        throwOnError: true,
+      });
+
+      const populated = await loadPopulatedDelivery(delivery._id, session);
+      return serializeDelivery(populated);
+    }
+
     const wasSupersededPending =
       delivery.assignmentStatus === ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE;
 
@@ -1422,6 +1872,10 @@ export const reassignDelivery = async ({
       throwOnError: true,
     });
 
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, updatedDelivery: updated });
+    }
+
     await recordAuditLog({
       userId: actingUser._id,
       action: "DELIVERY_REASSIGNED",
@@ -1451,6 +1905,7 @@ export const cancelDelivery = async ({
   reason,
   actingUser,
   ipAddress = null,
+  beforeCommitHook = null,
 }) => {
   return runTransaction(async (session) => {
     const delivery = await Delivery.findById(deliveryId).session(session);
@@ -1466,6 +1921,7 @@ export const cancelDelivery = async ({
     }
 
     if (
+      delivery.dispatchedAt ||
       !canTransitionDeliveryStatus(
         delivery.deliveryStatus,
         DELIVERY_STATUSES.CANCELLED
@@ -1483,6 +1939,152 @@ export const cancelDelivery = async ({
       Boolean(assignedDriverId) &&
       (delivery.assignmentStatus === ASSIGNMENT_STATUSES.PENDING_ACCEPTANCE ||
         delivery.assignmentStatus === ASSIGNMENT_STATUSES.ACCEPTED);
+
+    if (delivery.sourceOrder) {
+      if (delivery.reservationStatus !== RESERVATION_STATUSES.RESERVED) {
+        throw AppError.conflict(
+          `Cannot cancel order-originated delivery with reservation status ${delivery.reservationStatus}`,
+          "INVALID_ORDER_RESERVATION"
+        );
+      }
+
+      const linkedOrder = await verifyLinkedOrderForDeliveryTx({
+        delivery,
+        expectedOrderStatus: ORDER_STATUSES.DELIVERY_CREATED,
+        expectedOrderReservationStatus:
+          ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+        session,
+      });
+
+      await releaseStockForDelivery({
+        deliveryItems: delivery.items,
+        deliveryId: delivery._id,
+        deliveryReference: delivery.deliveryReference,
+        assignmentCycle: delivery.assignmentCycle,
+        reason: `Order-originated delivery cancelled by admin: ${reason}`,
+        actingUserId: actingUser._id,
+        session,
+        orderId: linkedOrder._id,
+        orderReference: linkedOrder.orderReference,
+        operationKeyPrefix: `delivery:${delivery._id.toString()}:order:${linkedOrder._id.toString()}:ORDER_DELIVERY_CANCEL_RELEASE`,
+      });
+
+      if (wasDriverBound) {
+        await restoreDriverAvailabilityIfAssigned({
+          driverId: assignedDriverId,
+          session,
+        });
+      }
+
+      const updatedHistory = wasDriverBound
+        ? updateCycleHistoryOutcome(
+            delivery.assignmentHistory,
+            delivery.assignmentCycle,
+            ASSIGNMENT_HISTORY_OUTCOMES.CANCELLED,
+            now,
+            reason
+          )
+        : delivery.assignmentHistory;
+
+      const nextAssignmentStatus = wasDriverBound
+        ? ASSIGNMENT_STATUSES.UNASSIGNED
+        : delivery.assignmentStatus;
+
+      const updated = await Delivery.findOneAndUpdate(
+        {
+          _id: delivery._id,
+          deliveryStatus: {
+            $in: [
+              DELIVERY_STATUSES.CREATED,
+              DELIVERY_STATUSES.RESERVED,
+              DELIVERY_STATUSES.ASSIGNED,
+              DELIVERY_STATUSES.ACCEPTED,
+            ],
+          },
+          reservationStatus: RESERVATION_STATUSES.RESERVED,
+          __v: delivery.__v,
+        },
+        {
+          $set: {
+            deliveryStatus: DELIVERY_STATUSES.CANCELLED,
+            assignmentStatus: nextAssignmentStatus,
+            reservationStatus: RESERVATION_STATUSES.RELEASED,
+            assignedDeliveryPersonnel: null,
+            assignedAt: null,
+            assignmentExpiresAt: null,
+            cancelledAt: now,
+            cancelledBy: actingUser._id,
+            cancellationReason: reason,
+            lastUpdatedBy: actingUser._id,
+            assignmentHistory: updatedHistory,
+          },
+          $inc: { __v: 1 },
+        },
+        { session, returnDocument: "after" }
+      );
+
+      if (!updated) {
+        throw AppError.conflict(
+          "Delivery changed concurrently during cancellation. Please retry.",
+          "CONCURRENT_DELIVERY_MODIFICATION"
+        );
+      }
+
+      await syncOrderOnDeliveryCancelledTx({
+        delivery: updated,
+        actingUser,
+        reason,
+        now,
+        assignedDriverId,
+        session,
+      });
+
+      if (wasDriverBound) {
+        await createNotification({
+          recipient: assignedDriverId,
+          title: `Delivery Cancelled: ${delivery.deliveryReference}`,
+          message: `Delivery ${delivery.deliveryReference} (${delivery.shopSnapshot.shopName}) was cancelled. Reason: ${reason}`,
+          type: NOTIFICATION_TYPES.DELIVERY_CANCELLED,
+          relatedEntityType: "Delivery",
+          relatedEntityId: delivery._id,
+          session,
+          throwOnError: true,
+        });
+      }
+
+      await recordAuditLog({
+        userId: actingUser._id,
+        action: "DELIVERY_CANCELLED",
+        module: "DELIVERIES",
+        entityType: "Delivery",
+        entityId: delivery._id,
+        description: `Cancelled order delivery ${delivery.deliveryReference} (${linkedOrder.orderReference}). Reason: ${reason}`,
+        metadata: {
+          deliveryReference: delivery.deliveryReference,
+          previousDeliveryStatus: delivery.deliveryStatus,
+          previousAssignmentStatus: delivery.assignmentStatus,
+          previousDeliveryPersonnelId: assignedDriverId?.toString?.() || null,
+          sourceOrder: linkedOrder._id.toString(),
+          orderReference: linkedOrder.orderReference,
+          releasedReservation: true,
+          reason,
+        },
+        ipAddress,
+        session,
+        throwOnError: true,
+      });
+
+      if (typeof beforeCommitHook === "function") {
+        await beforeCommitHook({
+          session,
+          updatedDelivery: updated,
+          order: linkedOrder,
+        });
+      }
+
+      const populated = await loadPopulatedDelivery(delivery._id, session);
+      return serializeDelivery(populated);
+    }
 
     if (delivery.reservationStatus === RESERVATION_STATUSES.RESERVED) {
       await releaseStockForDelivery({
@@ -1546,6 +2148,10 @@ export const cancelDelivery = async ({
         "Delivery changed concurrently during cancellation. Please retry.",
         "CONCURRENT_DELIVERY_MODIFICATION"
       );
+    }
+
+    if (typeof beforeCommitHook === "function") {
+      await beforeCommitHook({ session, updatedDelivery: updated });
     }
 
     if (wasDriverBound) {
@@ -1661,6 +2267,17 @@ export const dispatchDelivery = async ({
       );
     }
 
+    let linkedOrder = null;
+    if (delivery.sourceOrder) {
+      linkedOrder = await verifyLinkedOrderForDeliveryTx({
+        delivery,
+        expectedOrderStatus: ORDER_STATUSES.DELIVERY_CREATED,
+        expectedOrderReservationStatus:
+          ORDER_RESERVATION_STATUSES.TRANSFERRED_TO_DELIVERY,
+        session,
+      });
+    }
+
     const dispatchedItems = await dispatchReservedStockForDelivery({
       deliveryItems: delivery.items,
       deliveryId: delivery._id,
@@ -1668,6 +2285,7 @@ export const dispatchDelivery = async ({
       assignmentCycle: delivery.assignmentCycle,
       actingUserId: actingUser._id,
       session,
+      orderReference: delivery.sourceOrderReference || null,
     });
 
     const now = new Date();
@@ -1702,8 +2320,21 @@ export const dispatchDelivery = async ({
       );
     }
 
+    if (linkedOrder) {
+      await syncOrderOnDeliveryDispatchedTx({
+        delivery: updated,
+        actingUser,
+        now,
+        session,
+      });
+    }
+
     if (typeof beforeCommitHook === "function") {
-      await beforeCommitHook({ session, updatedDelivery: updated });
+      await beforeCommitHook({
+        session,
+        updatedDelivery: updated,
+        order: linkedOrder,
+      });
     }
 
     await createNotification({
@@ -1731,6 +2362,12 @@ export const dispatchDelivery = async ({
         totalDispatchedBaseEggs: delivery.totalRequestedBaseEggs,
         dispatchNotes: dispatchNotes || "",
         idempotencyKey: idempotencyKey || null,
+        ...(linkedOrder
+          ? {
+              sourceOrder: linkedOrder._id.toString(),
+              orderReference: linkedOrder.orderReference,
+            }
+          : {}),
       },
       ipAddress,
       session,

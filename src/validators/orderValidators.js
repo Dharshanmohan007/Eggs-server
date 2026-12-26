@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ORDER_STATUS_LIST } from "../constants/order.js";
+import { ORDER_LIST_FILTER_STATUS_LIST } from "../constants/order.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 const objectIdSchema = (label) =>
@@ -54,7 +54,7 @@ export const checkoutCartSchema = z
 
 export const shopkeeperOrderListQuerySchema = z
   .object({
-    status: z.enum(ORDER_STATUS_LIST).optional(),
+    status: z.enum(ORDER_LIST_FILTER_STATUS_LIST).optional(),
     search: z.string().trim().max(100).optional(),
     page: paginationInt(1, 10000),
     limit: paginationInt(20, 100),
@@ -77,7 +77,7 @@ export const cancelOrderSchema = z.preprocess(
 
 export const adminOrderListQuerySchema = z
   .object({
-    status: z.enum(ORDER_STATUS_LIST).optional(),
+    status: z.enum(ORDER_LIST_FILTER_STATUS_LIST).optional(),
     shopId: objectIdSchema("shop ID").optional(),
     search: z.string().trim().max(100).optional(),
     page: paginationInt(1, 10000),
@@ -122,6 +122,35 @@ export const expireOverdueOrdersBodySchema = z.preprocess(
   z
     .object({
       limit: paginationInt(25, 100),
+    })
+    .strict()
+);
+
+export const createDeliveryFromOrderSchema = z.preprocess(
+  (value) => (value === undefined ? {} : value),
+  z
+    .object({
+      deliveryPersonnelId: objectIdSchema("delivery personnel ID")
+        .nullable()
+        .optional(),
+      deliveryInstructions: z
+        .string()
+        .trim()
+        .max(1000, "Delivery instructions cannot exceed 1000 characters")
+        .optional()
+        .default(""),
+      adminNotes: z
+        .string()
+        .trim()
+        .max(1000, "Admin notes cannot exceed 1000 characters")
+        .optional()
+        .default(""),
+      idempotencyKey: z
+        .string()
+        .trim()
+        .min(1, "idempotencyKey cannot be empty")
+        .max(120, "idempotencyKey cannot exceed 120 characters")
+        .optional(),
     })
     .strict()
 );

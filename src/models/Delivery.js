@@ -628,6 +628,20 @@ const deliverySchema = new mongoose.Schema(
     },
     sourceOrder: {
       type: mongoose.Schema.Types.ObjectId,
+      ref: "Order",
+      default: null,
+    },
+    sourceOrderReference: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 40,
+      default: null,
+    },
+    requestFingerprint: {
+      type: String,
+      trim: true,
+      maxlength: 128,
       default: null,
     },
     assignmentHistory: {
@@ -685,6 +699,14 @@ deliverySchema.index({ reconciledAt: -1 });
 deliverySchema.index({ paymentStatus: 1, reconciledAt: -1 });
 deliverySchema.index({ "creditClosure.authorized": 1, completedAt: -1 });
 deliverySchema.index({ createdAt: -1 });
+deliverySchema.index(
+  { sourceOrder: 1 },
+  {
+    name: "delivery_source_order_unique",
+    unique: true,
+    partialFilterExpression: { sourceOrder: { $type: "objectId" } },
+  }
+);
 
 const Delivery =
   mongoose.models.Delivery || mongoose.model("Delivery", deliverySchema);

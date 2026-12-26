@@ -1,4 +1,5 @@
 import { ORDER_MUTATION_SOURCES } from "../constants/order.js";
+import { createDeliveryFromOrder } from "../services/orderDeliveryService.js";
 import { expireOverduePendingOrders } from "../services/orderExpiryService.js";
 import {
   approveAdminOrder,
@@ -183,3 +184,38 @@ export const expireOverdueOrdersController = asyncHandler(async (req, res) => {
     data: result,
   });
 });
+
+export const createDeliveryFromOrderController = asyncHandler(
+  async (req, res) => {
+    const idempotencyKey = extractIdempotencyKey(req);
+    const result = await createDeliveryFromOrder({
+      orderId: req.params.orderId,
+      actingUser: req.user,
+      payload: req.body,
+      idempotencyKey,
+      ipAddress: req.ip || null,
+    });
+
+    if (result.idempotentReplay) {
+      return sendSuccess(res, {
+        message: "Delivery already created for this order (idempotent replay)",
+        data: {
+          order: result.order,
+          delivery: result.delivery,
+          idempotentReplay: true,
+        },
+      });
+    }
+
+    return sendCreated(res, {
+      message: result.delivery?.assignedDeliveryPersonnel
+        ? "Delivery created from approved order and assigned to delivery personnel"
+        : "Delivery created from approved order awaiting manual driver assignment",
+      data: {
+        order: result.order,
+        delivery: result.delivery,
+        idempotentReplay: false,
+      },
+    });
+  }
+);

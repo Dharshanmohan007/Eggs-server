@@ -39,6 +39,7 @@ import {
   serializeMovement,
 } from "./inventoryService.js";
 import { createNotification, notifyActiveAdmins } from "./notificationService.js";
+import { syncOrderOnDeliveryCompletedTx } from "./orderDeliverySyncService.js";
 import {
   computeAuthoritativeBilling,
   computePaymentBalancesFromRecords,
@@ -2028,6 +2029,17 @@ export const closeDelivery = async ({
           { session }
         );
       }
+    }
+
+    if (delivery.sourceOrder) {
+      await syncOrderOnDeliveryCompletedTx({
+        delivery: updatedDelivery,
+        reconciliation: rec,
+        billing,
+        actingUser,
+        now,
+        session,
+      });
     }
 
     if (typeof beforeCommitHook === "function") {

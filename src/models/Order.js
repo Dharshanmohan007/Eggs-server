@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { CATALOG_PRICE_SOURCE_LIST } from "../constants/catalog.js";
 import { INVENTORY_UNIT_LIST } from "../constants/inventory.js";
 import {
+  ORDER_FULFILLMENT_OUTCOME_LIST,
   ORDER_RESERVATION_STATUS_LIST,
   ORDER_RESERVATION_STATUSES,
   ORDER_STATUS_LIST,
@@ -224,6 +225,15 @@ const reservationMetadataSchema = new mongoose.Schema(
       type: Date,
       required: true,
     },
+    transferredAt: {
+      type: Date,
+      default: null,
+    },
+    transferredToDelivery: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Delivery",
+      default: null,
+    },
     releasedAt: {
       type: Date,
       default: null,
@@ -239,6 +249,52 @@ const reservationMetadataSchema = new mongoose.Schema(
       required: true,
       trim: true,
       maxlength: 120,
+    },
+  },
+  { _id: false }
+);
+
+const nonNegativeSafeIntValidator = {
+  validator: (value) => Number.isSafeInteger(value) && value >= 0,
+  message: "Value must be a non-negative whole integer",
+};
+
+const fulfillmentSummarySchema = new mongoose.Schema(
+  {
+    outcome: {
+      type: String,
+      required: true,
+      enum: ORDER_FULFILLMENT_OUTCOME_LIST,
+    },
+    dispatchedEggs: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: nonNegativeSafeIntValidator,
+    },
+    deliveredEggs: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: nonNegativeSafeIntValidator,
+    },
+    undeliveredEggs: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: nonNegativeSafeIntValidator,
+    },
+    damagedEggs: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: nonNegativeSafeIntValidator,
+    },
+    billablePaise: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: nonNegativeSafeIntValidator,
     },
   },
   { _id: false }
@@ -378,6 +434,34 @@ const orderSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    linkedDelivery: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Delivery",
+      default: null,
+    },
+    linkedDeliveryReference: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 40,
+      default: null,
+    },
+    deliveryCreatedAt: {
+      type: Date,
+      default: null,
+    },
+    dispatchedAt: {
+      type: Date,
+      default: null,
+    },
+    completedAt: {
+      type: Date,
+      default: null,
+    },
+    fulfillmentSummary: {
+      type: fulfillmentSummarySchema,
+      default: null,
+    },
     rejectedAt: {
       type: Date,
       default: null,
@@ -412,6 +496,49 @@ const orderSchema = new mongoose.Schema(
       trim: true,
       maxlength: 500,
       default: "",
+    },
+    expiryMetadata: {
+      type: new mongoose.Schema(
+        {
+          attemptCount: {
+            type: Number,
+            required: true,
+            default: 0,
+            min: 0,
+            validate: {
+              validator: Number.isInteger,
+              message:
+                "expiryMetadata.attemptCount must be a non-negative integer",
+            },
+          },
+          lastAttemptAt: {
+            type: Date,
+            default: null,
+          },
+          lastFailureAt: {
+            type: Date,
+            default: null,
+          },
+          nextRetryAt: {
+            type: Date,
+            default: null,
+          },
+          lastErrorCode: {
+            type: String,
+            trim: true,
+            maxlength: 80,
+            default: null,
+          },
+          lastErrorMessage: {
+            type: String,
+            trim: true,
+            maxlength: 300,
+            default: null,
+          },
+        },
+        { _id: false }
+      ),
+      default: () => ({}),
     },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
@@ -470,6 +597,14 @@ orderSchema.index({ shop: 1, orderStatus: 1, createdAt: -1 });
 orderSchema.index({ orderStatus: 1, reviewDeadline: 1 });
 orderSchema.index({ orderStatus: 1, submittedAt: -1 });
 orderSchema.index({ shopkeeper: 1, createdAt: -1 });
+orderSchema.index(
+  { linkedDelivery: 1 },
+  {
+    name: "order_linked_delivery_unique",
+    unique: true,
+    partialFilterExpression: { linkedDelivery: { $type: "objectId" } },
+  }
+);
 
 const Order = mongoose.models.Order || mongoose.model("Order", orderSchema);
 

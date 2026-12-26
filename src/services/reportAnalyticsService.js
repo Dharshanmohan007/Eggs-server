@@ -8,8 +8,10 @@ import {
   RECONCILIATION_STATUSES,
   RETURN_STATUSES,
 } from "../constants/delivery.js";
-import { WRITE_OFF_MOVEMENT_TYPES } from "../constants/inventory.js";
-import { SALES_GRANULARITIES } from "../constants/reports.js";
+import {
+  classifyMovementReportCategory,
+  SALES_GRANULARITIES,
+} from "../constants/reports.js";
 import Delivery from "../models/Delivery.js";
 import DeliveryReconciliation from "../models/DeliveryReconciliation.js";
 import InventoryItem from "../models/InventoryItem.js";
@@ -865,9 +867,7 @@ export const getAnalyticsDashboardReport = async (query) => {
           : [],
       inventoryMovementDistribution: movementDistAgg.map((m) => ({
         movementType: m._id,
-        category: WRITE_OFF_MOVEMENT_TYPES.includes(m._id)
-          ? "WRITE_OFF"
-          : "STOCK_MUTATING",
+        category: classifyMovementReportCategory(m._id),
         eventCount: m.eventCount,
         totalBaseDelta: m.totalBaseDelta,
         totalAffectedEggs: m.totalAffectedEggs,

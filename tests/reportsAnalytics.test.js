@@ -75,7 +75,14 @@ const {
   ADJUSTMENT_DIRECTIONS,
   INVENTORY_MOVEMENT_TYPES,
   INVENTORY_UNITS,
+  PHYSICAL_STOCK_MOVEMENT_TYPES,
+  RESERVATION_MOVEMENT_TYPES,
+  WRITE_OFF_MOVEMENT_TYPES,
 } = await import("../src/constants/inventory.js");
+const {
+  classifyMovementReportCategory,
+  MOVEMENT_REPORT_CATEGORIES,
+} = await import("../src/constants/reports.js");
 
 let server;
 let baseUrl;
@@ -1397,4 +1404,362 @@ test("6. Phase 9 audit regressions: shop INACTIVE isolation, cross-period paymen
     );
     assert.ok(expRes.buffer.length > 0);
   }
+});
+
+test("7. Stage 3A inventory movement classification (STOCK_MUTATING vs RESERVATION vs WRITE_OFF vs UNKNOWN) and orderReference reporting/exports", async () => {
+  // 1. Exhaustive disjoint partition check for all movement types + unknown guard
+  const allDefinedTypes = Object.values(INVENTORY_MOVEMENT_TYPES);
+  const partitionSet = new Set([
+    ...PHYSICAL_STOCK_MOVEMENT_TYPES,
+    ...RESERVATION_MOVEMENT_TYPES,
+    ...WRITE_OFF_MOVEMENT_TYPES,
+  ]);
+  assert.equal(
+    PHYSICAL_STOCK_MOVEMENT_TYPES.length +
+      RESERVATION_MOVEMENT_TYPES.length +
+      WRITE_OFF_MOVEMENT_TYPES.length,
+    allDefinedTypes.length
+  );
+  assert.equal(partitionSet.size, allDefinedTypes.length);
+  for (const t of allDefinedTypes) {
+    assert.ok(partitionSet.has(t), `Missing movementType partition for ${t}`);
+  }
+  assert.equal(
+    classifyMovementReportCategory("LEGACY_UNKNOWN_MOVEMENT"),
+    MOVEMENT_REPORT_CATEGORIES.UNKNOWN
+  );
+  assert.equal(
+    classifyMovementReportCategory(INVENTORY_MOVEMENT_TYPES.ORDER_RESERVATION),
+    MOVEMENT_REPORT_CATEGORIES.RESERVATION
+  );
+  assert.equal(
+    classifyMovementReportCategory(INVENTORY_MOVEMENT_TYPES.STOCK_DISPATCHED),
+    MOVEMENT_REPORT_CATEGORIES.STOCK_MUTATING
+  );
+  assert.equal(
+    classifyMovementReportCategory(
+      INVENTORY_MOVEMENT_TYPES.RETURN_DAMAGE_WRITE_OFF
+    ),
+    MOVEMENT_REPORT_CATEGORIES.WRITE_OFF
+  );
+
+  // 2. Insert isolated Stage 3A movement fixtures in Dec 22..24 UTC/IST window (non-overlapping with Dec 15..20)
+  const ts = new Date("2026-12-22T06:00:00.000Z");
+  await InventoryMovement.create([
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.STOCK_IN,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.INCREASE,
+      enteredQuantity: 100,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: 100,
+      previousBaseQuantity: 4920,
+      newBaseQuantity: 5020,
+      reason: "Stage 3A physical receipt",
+      referenceType: "MANUAL_OPERATION",
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-stock-in-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.STOCK_RESERVED,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.DECREASE,
+      enteredQuantity: 30,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: -30,
+      previousBaseQuantity: 5020,
+      newBaseQuantity: 4990,
+      reason: "Delivery reservation DEL-S3A-001",
+      referenceType: "DELIVERY",
+      deliveryReference: "DEL-S3A-001",
+      orderReference: null,
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-del-resv-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.ORDER_RESERVATION,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.DECREASE,
+      enteredQuantity: 60,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: -60,
+      previousBaseQuantity: 4990,
+      newBaseQuantity: 4930,
+      reason: "Order reservation ORD-2026-00077",
+      referenceType: "ORDER",
+      orderReference: "ORD-2026-00077",
+      deliveryReference: null,
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-ord-resv-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.INCREASE,
+      enteredQuantity: 60,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: 60,
+      previousBaseQuantity: 4930,
+      newBaseQuantity: 4990,
+      reason: "Order cancel release ORD-2026-00078",
+      referenceType: "ORDER",
+      orderReference: "ORD-2026-00078",
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-ord-cancel-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.ORDER_REJECTION_RELEASE,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.INCREASE,
+      enteredQuantity: 30,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: 30,
+      previousBaseQuantity: 4990,
+      newBaseQuantity: 5020,
+      reason: "Order reject release ORD-2026-00079",
+      referenceType: "ORDER",
+      orderReference: "ORD-2026-00079",
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-ord-reject-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.ORDER_EXPIRY_RELEASE,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.INCREASE,
+      enteredQuantity: 30,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: 30,
+      previousBaseQuantity: 5020,
+      newBaseQuantity: 5050,
+      reason: "Order expiry release ORD-2026-00080",
+      referenceType: "ORDER",
+      orderReference: "ORD-2026-00080",
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-ord-exp-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+    {
+      inventoryItem: whiteEggs._id,
+      movementType: INVENTORY_MOVEMENT_TYPES.RETURN_DAMAGE_WRITE_OFF,
+      adjustmentDirection: ADJUSTMENT_DIRECTIONS.NONE,
+      enteredQuantity: 4,
+      enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+      conversionFactorUsed: 1,
+      packagingSnapshot: whiteEggs.packagingConfig,
+      baseQuantityDelta: 0,
+      affectedBaseEggs: 4,
+      previousBaseQuantity: 5050,
+      newBaseQuantity: 5050,
+      reason: "Stage 3A write-off",
+      referenceType: "DELIVERY",
+      deliveryReference: "DEL-S3A-002",
+      itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+      operationKey: "s3a-wo-1",
+      performedBy: superAdmin._id,
+      createdAt: ts,
+    },
+  ]);
+
+  // Insert synthetic legacy unknown movement type directly to verify unknown NEVER defaults to STOCK_MUTATING
+  await InventoryMovement.collection.insertOne({
+    inventoryItem: whiteEggs._id,
+    movementType: "LEGACY_UNKNOWN_TEST_TYPE",
+    adjustmentDirection: ADJUSTMENT_DIRECTIONS.NONE,
+    enteredQuantity: 10,
+    enteredUnit: INVENTORY_UNITS.INDIVIDUAL_EGGS,
+    conversionFactorUsed: 1,
+    packagingSnapshot: whiteEggs.packagingConfig,
+    baseQuantityDelta: 0,
+    affectedBaseEggs: 10,
+    previousBaseQuantity: 5050,
+    newBaseQuantity: 5050,
+    reason: "Legacy unrecognized type",
+    referenceType: "MANUAL_OPERATION",
+    itemSnapshot: { itemName: whiteEggs.itemName, eggType: whiteEggs.eggType },
+    operationKey: "s3a-unknown-1",
+    performedBy: superAdmin._id,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // 3. Direct /api/inventory/:id/movements serializer exposes orderReference (and null when non-order)
+  const directMovRes = await requestJson(
+    `/api/inventory/${whiteEggs._id.toString()}/movements?limit=50`,
+    { jar: superAdminJar }
+  );
+  assert.equal(directMovRes.response.status, 200);
+  const directOrdRow = directMovRes.data.data.find(
+    (m) => m.operationKey === "s3a-ord-resv-1"
+  );
+  const directDelRow = directMovRes.data.data.find(
+    (m) => m.operationKey === "s3a-del-resv-1"
+  );
+  assert.equal(directOrdRow.orderReference, "ORD-2026-00077");
+  assert.equal(directOrdRow.deliveryReference, null);
+  assert.equal(directDelRow.orderReference, null);
+  assert.equal(directDelRow.deliveryReference, "DEL-S3A-001");
+
+  // 4. ALL category summary distinguishes STOCK_MUTATING (1), RESERVATION (5), WRITE_OFF (1), UNKNOWN (1)
+  const allMovRes = await requestJson(
+    "/api/reports/inventory-movements?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&movementCategory=ALL&limit=50",
+    { jar: superAdminJar }
+  );
+  assert.equal(allMovRes.response.status, 200);
+  const sumAll = allMovRes.data.data.summary;
+  assert.equal(sumAll.totalMovements, 8);
+  assert.equal(sumAll.stockMutatingCount, 1);
+  assert.equal(sumAll.reservationCount, 5);
+  assert.equal(sumAll.writeOffCount, 1);
+  assert.equal(sumAll.unknownCount, 1);
+
+  // RESERVATION category strictly returns the 5 reservation/release rows with accurate flags
+  const resvCatRes = await requestJson(
+    "/api/reports/inventory-movements?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&movementCategory=RESERVATION&limit=50",
+    { jar: superAdminJar }
+  );
+  assert.equal(resvCatRes.response.status, 200);
+  assert.equal(resvCatRes.data.data.rows.length, 5);
+  for (const r of resvCatRes.data.data.rows) {
+    assert.equal(r.movementCategory, MOVEMENT_REPORT_CATEGORIES.RESERVATION);
+    assert.equal(r.isReservationMovement, true);
+    assert.equal(r.isZeroDeltaWriteOff, false);
+    assert.equal(r.affectsTotalPhysicalStock, false);
+  }
+
+  // STOCK_MUTATING category strictly excludes RESERVATION, WRITE_OFF, and UNKNOWN
+  const physCatRes = await requestJson(
+    "/api/reports/inventory-movements?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&movementCategory=STOCK_MUTATING&limit=50",
+    { jar: superAdminJar }
+  );
+  assert.equal(physCatRes.response.status, 200);
+  assert.equal(physCatRes.data.data.rows.length, 1);
+  assert.equal(
+    physCatRes.data.data.rows[0].movementType,
+    INVENTORY_MOVEMENT_TYPES.STOCK_IN
+  );
+  assert.equal(physCatRes.data.data.rows[0].affectsTotalPhysicalStock, true);
+
+  // 5. Search by search=ORD-..., explicit orderReference filter, and existing search=DEL-... all work
+  const searchOrd = await requestJson(
+    "/api/reports/inventory-movements?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&search=ORD-2026-00077",
+    { jar: superAdminJar }
+  );
+  assert.equal(searchOrd.response.status, 200);
+  assert.equal(searchOrd.data.data.rows.length, 1);
+  assert.equal(searchOrd.data.data.rows[0].orderReference, "ORD-2026-00077");
+
+  const filterOrd = await requestJson(
+    "/api/reports/inventory-movements?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&orderReference=ORD-2026-00078",
+    { jar: superAdminJar }
+  );
+  assert.equal(filterOrd.response.status, 200);
+  assert.equal(filterOrd.data.data.rows.length, 1);
+  assert.equal(
+    filterOrd.data.data.rows[0].movementType,
+    INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE
+  );
+
+  const searchDel = await requestJson(
+    "/api/reports/inventory-movements?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&search=DEL-S3A-001",
+    { jar: superAdminJar }
+  );
+  assert.equal(searchDel.response.status, 200);
+  assert.equal(searchDel.data.data.rows.length, 1);
+  assert.equal(searchDel.data.data.rows[0].deliveryReference, "DEL-S3A-001");
+  assert.equal(searchDel.data.data.rows[0].orderReference, null);
+
+  // 6. Dashboard, Sales & Inventory Report agree with movement categorization & sales/dispatch/write-off metrics stay unaffected
+  const dashRes = await requestJson(
+    "/api/reports/dashboard?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24",
+    { jar: superAdminJar }
+  );
+  assert.equal(dashRes.response.status, 200);
+  assert.equal(dashRes.data.data.kpis.totalDispatchedEggs, 0);
+  assert.equal(dashRes.data.data.kpis.totalApprovedDeliveredEggs, 0);
+  assert.equal(dashRes.data.data.kpis.totalDamagedEggs, 0);
+  assert.equal(dashRes.data.data.kpis.totalMissingEggs, 0);
+
+  const salesEmptyRes = await requestJson(
+    "/api/reports/sales?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&granularity=daily",
+    { jar: superAdminJar }
+  );
+  assert.equal(salesEmptyRes.response.status, 200);
+  assert.equal(salesEmptyRes.data.data.summary.totalApprovedDeliveredEggs, 0);
+  assert.equal(salesEmptyRes.data.data.summary.totalBillablePaise, 0);
+  const dist = dashRes.data.data.charts.inventoryMovementDistribution;
+  const distOrdResv = dist.find(
+    (d) => d.movementType === INVENTORY_MOVEMENT_TYPES.ORDER_RESERVATION
+  );
+  const distUnknown = dist.find(
+    (d) => d.movementType === "LEGACY_UNKNOWN_TEST_TYPE"
+  );
+  assert.equal(distOrdResv.category, MOVEMENT_REPORT_CATEGORIES.RESERVATION);
+  assert.equal(distUnknown.category, MOVEMENT_REPORT_CATEGORIES.UNKNOWN);
+
+  const invRep = await requestJson(
+    "/api/reports/inventory?datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24",
+    { jar: superAdminJar }
+  );
+  assert.equal(invRep.response.status, 200);
+  const invSumOrd = invRep.data.data.movementSummary.find(
+    (m) => m.movementType === INVENTORY_MOVEMENT_TYPES.ORDER_RESERVATION
+  );
+  assert.equal(invSumOrd.category, MOVEMENT_REPORT_CATEGORIES.RESERVATION);
+
+  // 7. CSV and XLSX exports include Related Order column, respect filters/search, and preserve RESERVATION category
+  const csvMov = await requestBinary(
+    "/api/reports/export/inventory-movements?format=csv&datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&movementCategory=RESERVATION&search=ORD-2026-00077",
+    { jar: superAdminJar }
+  );
+  assert.equal(csvMov.response.status, 200);
+  const csvBody = csvMov.buffer.toString("utf8");
+  assert.ok(csvBody.includes("Related Order"));
+  assert.ok(csvBody.includes("ORD-2026-00077"));
+  assert.ok(csvBody.includes("RESERVATION"));
+  assert.equal(csvBody.includes("ORD-2026-00078"), false);
+
+  const xlsxMov = await requestBinary(
+    "/api/reports/export/inventory-movements?format=xlsx&datePreset=CUSTOM&startDate=2026-12-22&endDate=2026-12-24&movementCategory=RESERVATION",
+    { jar: superAdminJar }
+  );
+  assert.equal(xlsxMov.response.status, 200);
+  const wbMov = new ExcelJS.Workbook();
+  await wbMov.xlsx.load(xlsxMov.buffer);
+  const wsMov = wbMov.getWorksheet("Report");
+  assert.ok(wsMov);
+  let sawOrderHeader = false;
+  let sawOrderValue = false;
+  let sawReservationCategory = false;
+  wsMov.eachRow((row) => {
+    const vals = row.values.map((v) => String(v ?? ""));
+    if (vals.includes("Related Order")) sawOrderHeader = true;
+    if (vals.includes("ORD-2026-00079")) sawOrderValue = true;
+    if (vals.includes("RESERVATION")) sawReservationCategory = true;
+  });
+  assert.equal(sawOrderHeader, true);
+  assert.equal(sawOrderValue, true);
+  assert.equal(sawReservationCategory, true);
 });

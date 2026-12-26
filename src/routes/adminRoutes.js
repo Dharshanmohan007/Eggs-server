@@ -13,6 +13,7 @@ import { getAuditLogs } from "../controllers/auditLogController.js";
 import { getDashboard } from "../controllers/dashboardController.js";
 import {
   approveAdminOrderController,
+  createDeliveryFromOrderController,
   expireOverdueOrdersController,
   getAdminOrderByIdController,
   getAdminOrdersController,
@@ -38,6 +39,7 @@ import {
 import {
   adminOrderListQuerySchema,
   approveOrderSchema,
+  createDeliveryFromOrderSchema,
   expireOverdueOrdersBodySchema,
   orderIdParamSchema,
   rejectOrderSchema,
@@ -104,6 +106,12 @@ router.patch(
   validateParams(orderIdParamSchema),
   validateBody(rejectOrderSchema),
   rejectAdminOrderController
+);
+router.post(
+  "/orders/:orderId/create-delivery",
+  validateParams(orderIdParamSchema),
+  validateBody(createDeliveryFromOrderSchema),
+  createDeliveryFromOrderController
 );
 
 export default router;

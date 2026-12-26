@@ -20,6 +20,12 @@ import { recordAuditLog } from "./auditService.js";
 import { notifyActiveAdmins } from "./notificationService.js";
 import { recordPriceHistoryTransition } from "./priceHistoryHelper.js";
 
+const ORDER_RELEASE_MOVEMENT_TYPES = Object.freeze([
+  INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE,
+  INVENTORY_MOVEMENT_TYPES.ORDER_REJECTION_RELEASE,
+  INVENTORY_MOVEMENT_TYPES.ORDER_EXPIRY_RELEASE,
+]);
+
 export const serializeInventoryItem = (item) => {
   const plain = typeof item.toObject === "function" ? item.toObject() : item;
   const isLowStock = plain.availableBaseEggs <= plain.minimumStockBaseEggs;
@@ -97,6 +103,7 @@ export const serializeMovement = (movement) => ({
   referenceType: movement.referenceType,
   referenceId: movement.referenceId?.toString?.() || null,
   deliveryReference: movement.deliveryReference || null,
+  orderReference: movement.orderReference || null,
   itemSnapshot: movement.itemSnapshot || null,
   operationKey: movement.operationKey || null,
   performedBy: movement.performedBy?._id
@@ -1080,6 +1087,9 @@ export const releaseStockForDelivery = async ({
   reason,
   actingUserId,
   session,
+  orderId = null,
+  orderReference = null,
+  operationKeyPrefix = null,
 }) => {
   for (const item of deliveryItems) {
     const neededEggs = item.neededEggs;
@@ -1091,6 +1101,40 @@ export const releaseStockForDelivery = async ({
       throw AppError.notFound(
         `Inventory item for snapshot "${item.itemNameSnapshot}" was not found`,
         "INVENTORY_ITEM_NOT_FOUND"
+      );
+    }
+
+    const operationKey = operationKeyPrefix
+      ? `${operationKeyPrefix}:${INVENTORY_MOVEMENT_TYPES.STOCK_RELEASED}:${inventoryDoc._id.toString()}`
+      : `${deliveryId.toString()}:cycle-${assignmentCycle}:${INVENTORY_MOVEMENT_TYPES.STOCK_RELEASED}:${inventoryDoc._id.toString()}`;
+
+    const duplicateChecks = [{ operationKey }];
+    if (orderId) {
+      duplicateChecks.push({
+        referenceType: "ORDER",
+        referenceId: orderId,
+        inventoryItem: inventoryDoc._id,
+        movementType: { $in: ORDER_RELEASE_MOVEMENT_TYPES },
+      });
+      duplicateChecks.push({
+        referenceType: "DELIVERY",
+        referenceId: deliveryId,
+        inventoryItem: inventoryDoc._id,
+        movementType: INVENTORY_MOVEMENT_TYPES.STOCK_RELEASED,
+      });
+    }
+
+    const existingMovement = await InventoryMovement.findOne({
+      $or: duplicateChecks,
+    })
+      .session(session)
+      .select("_id")
+      .lean();
+
+    if (existingMovement) {
+      throw AppError.conflict(
+        `Duplicate release movement prevented for "${inventoryDoc.itemName}"`,
+        "DUPLICATE_INVENTORY_MOVEMENT"
       );
     }
 
@@ -1129,16 +1173,13 @@ export const releaseStockForDelivery = async ({
       );
     }
 
-    const operationKey = `${deliveryId.toString()}:cycle-${assignmentCycle}:${INVENTORY_MOVEMENT_TYPES.STOCK_RELEASED}:${inventoryDoc._id.toString()}`;
-    const existingMovement = await InventoryMovement.findOne({ operationKey })
-      .session(session)
-      .select("_id")
-      .lean();
-
-    if (existingMovement) {
+    if (
+      updatedItem.availableBaseEggs + updatedItem.reservedBaseEggs !==
+      updatedItem.totalBaseEggs
+    ) {
       throw AppError.conflict(
-        `Duplicate release movement prevented for "${inventoryDoc.itemName}"`,
-        "DUPLICATE_INVENTORY_MOVEMENT"
+        `Inventory accounting invariant violated for "${inventoryDoc.itemName}"`,
+        "INVENTORY_INVARIANT_VIOLATION"
       );
     }
 
@@ -1166,6 +1207,7 @@ export const releaseStockForDelivery = async ({
           referenceType: "DELIVERY",
           referenceId: deliveryId,
           deliveryReference,
+          orderReference: orderReference || null,
           itemSnapshot: {
             itemName: item.itemNameSnapshot,
             eggType: item.eggTypeSnapshot,
@@ -1187,6 +1229,7 @@ export const dispatchReservedStockForDelivery = async ({
   assignmentCycle,
   actingUserId,
   session,
+  orderReference = null,
 }) => {
   const dispatchedItems = [];
 
@@ -1294,6 +1337,7 @@ export const dispatchReservedStockForDelivery = async ({
           referenceType: "DELIVERY",
           referenceId: deliveryId,
           deliveryReference,
+          orderReference: orderReference || null,
           itemSnapshot: {
             itemName: item.itemNameSnapshot,
             eggType: item.eggTypeSnapshot,
@@ -1633,12 +1677,6 @@ export const recordReconciledDamageWriteOffs = async ({
 
   return createdMovements;
 };
-
-const ORDER_RELEASE_MOVEMENT_TYPES = Object.freeze([
-  INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE,
-  INVENTORY_MOVEMENT_TYPES.ORDER_REJECTION_RELEASE,
-  INVENTORY_MOVEMENT_TYPES.ORDER_EXPIRY_RELEASE,
-]);
 
 /**
  * Atomically reserves inventory for a submitted shop order inside a MongoDB transaction.
