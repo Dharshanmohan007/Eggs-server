@@ -4,7 +4,8 @@ import { sendSuccess } from "../utils/apiResponse.js";
 export const getHealthStatus = (req, res) => {
   const database = getDatabaseStatus();
   const isHealthy = database.readyState === 1;
-  const requireDb = req.query.strict === "true";
+  const query = req.validatedQuery || req.query;
+  const requireDb = query?.strict === "true";
 
   const statusCode = requireDb && !isHealthy ? 503 : 200;
 
@@ -14,7 +15,10 @@ export const getHealthStatus = (req, res) => {
     data: {
       status: isHealthy ? "ok" : "degraded",
       service: "eggs-server",
-      database,
+      database: {
+        readyState: database.readyState,
+        state: database.state,
+      },
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     },

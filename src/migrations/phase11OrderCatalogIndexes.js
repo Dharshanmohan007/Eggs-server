@@ -345,7 +345,7 @@ if (isDirectExecution()) {
     try {
       await connectDatabase();
       const result = await migratePhase11CatalogIndexes({ dryRun });
-      console.log(JSON.stringify(result, null, 2));
+      logger.info({ report: result }, "Phase 11 catalog index migration completed");
       await disconnectDatabase();
       process.exit(0);
     } catch (error) {

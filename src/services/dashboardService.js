@@ -4,8 +4,13 @@ import {
   DELIVERY_AVAILABILITY,
   ROLES,
 } from "../constants/auth.js";
+import {
+  ORDER_FULFILLMENT_OUTCOMES,
+  ORDER_STATUSES,
+} from "../constants/order.js";
 import AuditLog from "../models/AuditLog.js";
 import Notification from "../models/Notification.js";
+import Order from "../models/Order.js";
 import User from "../models/User.js";
 
 const getDeliveryPersonnelStats = async () => {
@@ -162,11 +167,80 @@ const getInventoryStats = async () => {
   };
 };
 
+const getOrderOperationsStats = async () => {
+  const [statusAgg, fulfillmentAgg] = await Promise.all([
+    Order.aggregate([
+      {
+        $group: {
+          _id: "$orderStatus",
+          count: { $sum: 1 },
+          awaitingDeliveryCreation: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ["$orderStatus", ORDER_STATUSES.APPROVED] },
+                    { $eq: [{ $ifNull: ["$linkedDelivery", null] }, null] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]),
+    Order.aggregate([
+      {
+        $match: {
+          "fulfillmentSummary.outcome": {
+            $in: [
+              ORDER_FULFILLMENT_OUTCOMES.FULL,
+              ORDER_FULFILLMENT_OUTCOMES.PARTIAL,
+              ORDER_FULFILLMENT_OUTCOMES.FAILED_DELIVERY,
+            ],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: "$fulfillmentSummary.outcome",
+          count: { $sum: 1 },
+        },
+      },
+    ]),
+  ]);
+
+  const byStatus = new Map(statusAgg.map((r) => [r._id, r]));
+  const byOutcome = new Map(fulfillmentAgg.map((r) => [r._id, r.count || 0]));
+  const totalOrders = statusAgg.reduce((sum, r) => sum + (r.count || 0), 0);
+
+  return {
+    totalOrders,
+    pendingReview: byStatus.get(ORDER_STATUSES.PENDING_REVIEW)?.count || 0,
+    approved: byStatus.get(ORDER_STATUSES.APPROVED)?.count || 0,
+    awaitingDeliveryCreation:
+      byStatus.get(ORDER_STATUSES.APPROVED)?.awaitingDeliveryCreation || 0,
+    deliveryCreated: byStatus.get(ORDER_STATUSES.DELIVERY_CREATED)?.count || 0,
+    dispatched: byStatus.get(ORDER_STATUSES.DISPATCHED)?.count || 0,
+    completed: byStatus.get(ORDER_STATUSES.COMPLETED)?.count || 0,
+    rejected: byStatus.get(ORDER_STATUSES.REJECTED)?.count || 0,
+    cancelled: byStatus.get(ORDER_STATUSES.CANCELLED)?.count || 0,
+    expired: byStatus.get(ORDER_STATUSES.EXPIRED)?.count || 0,
+    fullFulfillment: byOutcome.get(ORDER_FULFILLMENT_OUTCOMES.FULL) || 0,
+    partialFulfillment: byOutcome.get(ORDER_FULFILLMENT_OUTCOMES.PARTIAL) || 0,
+    failedDelivery:
+      byOutcome.get(ORDER_FULFILLMENT_OUTCOMES.FAILED_DELIVERY) || 0,
+  };
+};
+
 export const getAdminDashboardMetrics = async (actingUser) => {
   const [
     deliveryPersonnel,
     shops,
     inventory,
+    orderOperations,
     unreadNotifications,
     pendingUsers,
     recentAuditLogs,
@@ -174,6 +248,7 @@ export const getAdminDashboardMetrics = async (actingUser) => {
     getDeliveryPersonnelStats(),
     getShopStats(),
     getInventoryStats(),
+    getOrderOperationsStats(),
     Notification.countDocuments({
       recipient: actingUser._id,
       isRead: false,
@@ -197,6 +272,7 @@ export const getAdminDashboardMetrics = async (actingUser) => {
     deliveryPersonnel,
     shops,
     inventory,
+    orderOperations,
     notifications: {
       unreadCount: unreadNotifications,
     },

@@ -6,6 +6,7 @@ import {
   getDeliveriesReportController,
   getInventoryMovementsReportController,
   getInventoryReportController,
+  getOrdersReportController,
   getPaymentReconciliationReportController,
   getPaymentsReportController,
   getPersonnelPerformanceReportController,
@@ -19,6 +20,7 @@ import {
   authorizeRoles,
   requirePasswordUpdated,
 } from "../middleware/authMiddleware.js";
+import { exportRateLimiter } from "../middleware/rateLimiter.js";
 import { validateParams, validateQuery } from "../middleware/validate.js";
 import {
   dashboardReportQuerySchema,
@@ -27,6 +29,7 @@ import {
   exportQuerySchema,
   inventoryMovementsReportQuerySchema,
   inventoryReportQuerySchema,
+  ordersReportQuerySchema,
   paymentReconciliationQuerySchema,
   paymentsReportQuerySchema,
   personnelPerformanceQuerySchema,
@@ -44,6 +47,12 @@ router.get(
   "/dashboard",
   validateQuery(dashboardReportQuerySchema),
   getDashboardAnalyticsController
+);
+
+router.get(
+  "/orders",
+  validateQuery(ordersReportQuerySchema),
+  getOrdersReportController
 );
 
 router.get(
@@ -114,6 +123,7 @@ router.get(
 
 router.get(
   "/export/:reportType",
+  exportRateLimiter,
   validateParams(exportParamsSchema),
   validateQuery(exportQuerySchema),
   exportReportController

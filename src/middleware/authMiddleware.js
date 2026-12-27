@@ -4,6 +4,7 @@ import Shop, { SHOP_STATUSES } from "../models/Shop.js";
 import User from "../models/User.js";
 import AppError from "../utils/AppError.js";
 import asyncHandler from "../utils/asyncHandler.js";
+import logger from "../utils/logger.js";
 import { ACCESS_COOKIE_NAME, verifyAccessToken } from "../utils/tokens.js";
 
 export const authenticate = asyncHandler(async (req, _res, next) => {
@@ -39,20 +40,25 @@ export const authenticate = asyncHandler(async (req, _res, next) => {
     );
   }
 
-  if (decoded.sid) {
-    const activeSession = await RefreshToken.exists({
-      familyId: decoded.sid,
-      user: user._id,
-      revokedAt: null,
-      expiresAt: { $gt: new Date() },
-    });
+  if (typeof decoded.sid !== "string" || !decoded.sid.trim()) {
+    throw AppError.unauthorized(
+      "Session identifier missing or invalid. Please sign in again.",
+      "INVALID_ACCESS_TOKEN"
+    );
+  }
 
-    if (!activeSession) {
-      throw AppError.unauthorized(
-        "Session has been revoked. Please sign in again.",
-        "SESSION_REVOKED"
-      );
-    }
+  const activeSession = await RefreshToken.exists({
+    familyId: decoded.sid,
+    user: user._id,
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  });
+
+  if (!activeSession) {
+    throw AppError.unauthorized(
+      "Session has been revoked. Please sign in again.",
+      "SESSION_REVOKED"
+    );
   }
 
   if (user.accountStatus === ACCOUNT_STATUSES.PENDING_APPROVAL) {
@@ -98,6 +104,18 @@ export const authorizeRoles =
     }
 
     if (!allowedRoles.includes(req.user.role)) {
+      logger.warn(
+        {
+          event: "AUTHORIZATION_DENIED",
+          userId: req.user._id?.toString(),
+          role: req.user.role,
+          allowedRoles,
+          method: req.method,
+          path: req.originalUrl,
+          ip: req.ip || null,
+        },
+        "Blocked request lacking required role permission"
+      );
       return next(
         AppError.forbidden(
           "You do not have permission to perform this action",

@@ -1,16 +1,21 @@
 import {
-  ASSIGNMENT_STATUSES,
   DELIVERY_PAYMENT_STATUSES,
   DELIVERY_STATUSES,
   PAYMENT_VERIFICATION_STATUSES,
   RECONCILIATION_STATUSES,
 } from "../constants/delivery.js";
+import { ORDER_STATUSES } from "../constants/order.js";
 import Delivery from "../models/Delivery.js";
 import DeliveryReconciliation from "../models/DeliveryReconciliation.js";
+import Order from "../models/Order.js";
 import PaymentRecord from "../models/PaymentRecord.js";
 import { SHOP_STATUSES } from "../models/Shop.js";
 import User from "../models/User.js";
 import { serializeUser } from "./authService.js";
+import {
+  deriveShopSafePaymentStatus,
+  serializeShopSafeDriver,
+} from "./orderVisibilityHelpers.js";
 import { computeDeliveryApprovedBillable } from "./reportQueryHelpers.js";
 
 const ACTIVE_DELIVERY_STATES = new Set([
@@ -51,22 +56,7 @@ const buildShopStatusInfo = (shop) => {
     readOnlyNotice: isInactive
       ? "This shop is currently INACTIVE. Active business operations and new orders are disabled; historical records remain available in read-only mode."
       : null,
-    phaseNote:
-      "Self-service egg catalogue browsing and online ordering will be introduced in Phase 11.",
   };
-};
-
-const deriveShopSafePaymentStatus = (billablePaise, verifiedPaidPaise) => {
-  if (billablePaise === null || billablePaise === undefined) {
-    return DELIVERY_PAYMENT_STATUSES.NOT_APPLICABLE;
-  }
-  if (verifiedPaidPaise >= billablePaise) {
-    return DELIVERY_PAYMENT_STATUSES.PAID;
-  }
-  if (verifiedPaidPaise > 0) {
-    return DELIVERY_PAYMENT_STATUSES.PARTIALLY_PAID;
-  }
-  return DELIVERY_PAYMENT_STATUSES.UNPAID;
 };
 
 export const getShopkeeperProfileData = ({ user, linkedShop }) => ({
@@ -84,70 +74,107 @@ export const getShopkeeperDashboardData = async ({
   const limit = Number(query.limit || 15);
   const shopId = linkedShop._id;
 
-  const allShopDeliveries = await Delivery.aggregate([
-    { $match: { shop: shopId } },
-    { $sort: { createdAt: -1, _id: -1 } },
-    {
-      $lookup: {
-        from: DeliveryReconciliation.collection.name,
-        let: { delId: "$_id" },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  { $eq: ["$delivery", "$$delId"] },
-                  { $eq: ["$status", RECONCILIATION_STATUSES.APPROVED] },
-                ],
+  const [allShopDeliveries, orderCountsAgg] = await Promise.all([
+    Delivery.aggregate([
+      { $match: { shop: shopId } },
+      { $sort: { createdAt: -1, _id: -1 } },
+      {
+        $lookup: {
+          from: DeliveryReconciliation.collection.name,
+          let: { delId: "$_id" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$delivery", "$$delId"] },
+                    { $eq: ["$status", RECONCILIATION_STATUSES.APPROVED] },
+                  ],
+                },
               },
             },
-          },
-          { $project: { status: 1, reviewedAt: 1, items: 1, totals: 1 } },
-        ],
-        as: "_approvedRec",
+            { $project: { status: 1, reviewedAt: 1, items: 1, totals: 1 } },
+          ],
+          as: "_approvedRec",
+        },
       },
-    },
-    {
-      $lookup: {
-        from: PaymentRecord.collection.name,
-        let: { delId: "$_id" },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  { $eq: ["$delivery", "$$delId"] },
-                  {
-                    $eq: [
-                      "$verificationStatus",
-                      PAYMENT_VERIFICATION_STATUSES.VERIFIED,
-                    ],
-                  },
-                ],
+      {
+        $lookup: {
+          from: PaymentRecord.collection.name,
+          let: { delId: "$_id" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$delivery", "$$delId"] },
+                    {
+                      $eq: [
+                        "$verificationStatus",
+                        PAYMENT_VERIFICATION_STATUSES.VERIFIED,
+                      ],
+                    },
+                  ],
+                },
               },
             },
-          },
-          {
-            $group: {
-              _id: null,
-              verifiedPaidPaise: { $sum: "$amountPaise" },
-              verifiedCount: { $sum: 1 },
+            {
+              $group: {
+                _id: null,
+                verifiedPaidPaise: { $sum: "$amountPaise" },
+                verifiedCount: { $sum: 1 },
+              },
             },
+          ],
+          as: "_verifiedPayAgg",
+        },
+      },
+      {
+        $lookup: {
+          from: User.collection.name,
+          localField: "assignedDeliveryPersonnel",
+          foreignField: "_id",
+          pipeline: [{ $project: { fullName: 1, phone: 1 } }],
+          as: "_driver",
+        },
+      },
+    ]),
+    Order.aggregate([
+      {
+        $match: {
+          shop: shopId,
+          orderStatus: {
+            $in: [
+              ORDER_STATUSES.PENDING_REVIEW,
+              ORDER_STATUSES.APPROVED,
+              ORDER_STATUSES.DELIVERY_CREATED,
+              ORDER_STATUSES.DISPATCHED,
+              ORDER_STATUSES.COMPLETED,
+            ],
           },
-        ],
-        as: "_verifiedPayAgg",
+        },
       },
-    },
-    {
-      $lookup: {
-        from: User.collection.name,
-        localField: "assignedDeliveryPersonnel",
-        foreignField: "_id",
-        pipeline: [{ $project: { fullName: 1, phone: 1 } }],
-        as: "_driver",
+      {
+        $group: {
+          _id: "$orderStatus",
+          count: { $sum: 1 },
+        },
       },
-    },
+    ]),
   ]);
+
+  const orderCountByStatus = new Map(
+    orderCountsAgg.map((entry) => [entry._id, entry.count || 0])
+  );
+  const orderSummary = {
+    pendingReviewCount:
+      orderCountByStatus.get(ORDER_STATUSES.PENDING_REVIEW) || 0,
+    approvedCount: orderCountByStatus.get(ORDER_STATUSES.APPROVED) || 0,
+    inDeliveryCount:
+      (orderCountByStatus.get(ORDER_STATUSES.DELIVERY_CREATED) || 0) +
+      (orderCountByStatus.get(ORDER_STATUSES.DISPATCHED) || 0),
+    completedCount: orderCountByStatus.get(ORDER_STATUSES.COMPLETED) || 0,
+  };
 
   let totalDeliveries = 0;
   let activeDeliveries = 0;
@@ -207,10 +234,7 @@ export const getShopkeeperDashboardData = async ({
     }
 
     const driverDoc = d._driver?.[0] || null;
-    const canShowAssignedDriver =
-      Boolean(driverDoc) &&
-      d.assignmentStatus === ASSIGNMENT_STATUSES.ACCEPTED &&
-      d.deliveryStatus !== DELIVERY_STATUSES.CANCELLED;
+    const safeDriver = serializeShopSafeDriver(d, driverDoc);
 
     const dispatchedEggs = (d.items || []).reduce(
       (sum, item) => sum + (item.dispatchedEggs || 0),
@@ -220,6 +244,8 @@ export const getShopkeeperDashboardData = async ({
     mappedDeliveries.push({
       id: d._id.toString(),
       deliveryReference: d.deliveryReference,
+      sourceOrder: d.sourceOrder ? d.sourceOrder.toString() : null,
+      sourceOrderReference: d.sourceOrderReference || null,
       deliveryStatus: d.deliveryStatus,
       reconciliationApproved: Boolean(isApprovedRec),
       createdAt: d.createdAt,
@@ -234,12 +260,7 @@ export const getShopkeeperDashboardData = async ({
       deliveredEggs,
       undeliveredEggs,
       damagedEggs,
-      driver: canShowAssignedDriver
-        ? {
-            fullName: driverDoc.fullName,
-            phone: driverDoc.phone || null,
-          }
-        : null,
+      driver: safeDriver,
       billingSummary: {
         pricingConfigured: billablePaise !== null,
         totalAmountDuePaise: billablePaise,
@@ -283,6 +304,7 @@ export const getShopkeeperDashboardData = async ({
       totalOutstandingPaise,
       unpricedDeliveriesCount,
     },
+    orderSummary,
     deliveries: pagedDeliveries,
     pagination: {
       page,

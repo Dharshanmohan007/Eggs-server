@@ -14,6 +14,7 @@ import {
   getReturnsDiscrepancyReport,
   getShopPerformanceReport,
 } from "../services/reportOperationsService.js";
+import { getOrdersReport } from "../services/orderReportService.js";
 import { sendPaginated, sendSuccess } from "../utils/apiResponse.js";
 import asyncHandler from "../utils/asyncHandler.js";
 import logger from "../utils/logger.js";
@@ -32,6 +33,23 @@ export const getDeliveriesReportController = asyncHandler(async (req, res) => {
     message: "Delivery report retrieved successfully",
     data: {
       dateRange: result.dateRange,
+      rows: result.rows,
+    },
+    meta: { pagination: result.pagination },
+  });
+});
+
+export const getOrdersReportController = asyncHandler(async (req, res) => {
+  const result = await getOrdersReport(req.validatedQuery);
+  return sendSuccess(res, {
+    message: "Order operational report retrieved successfully",
+    data: {
+      dateRange: result.dateRange,
+      summary: result.summary,
+      fulfillmentBreakdown: result.fulfillmentBreakdown,
+      durations: result.durations,
+      charts: result.charts,
+      filterOptions: result.filterOptions,
       rows: result.rows,
     },
     meta: { pagination: result.pagination },

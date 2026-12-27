@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   ASSIGNMENT_STATUS_LIST,
+  DELIVERY_ORIGIN_TYPE_LIST,
   DELIVERY_STATUS_LIST,
   RESERVATION_STATUS_LIST,
   RETURN_STATUS_LIST,
@@ -183,6 +184,7 @@ export const listDeliveriesQuerySchema = z
     returnStatus: z.enum(RETURN_STATUS_LIST).optional(),
     shopId: objectIdSchema("shop ID").optional(),
     deliveryPersonnelId: objectIdSchema("delivery personnel ID").optional(),
+    originType: z.enum(DELIVERY_ORIGIN_TYPE_LIST).optional(),
     expiredOnly: z.enum(["true", "false"]).optional(),
     search: z.string().trim().max(100).optional(),
     page: z.coerce.number().int().min(1).default(1),

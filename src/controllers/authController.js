@@ -54,17 +54,9 @@ export const login = asyncHandler(async (req, res) => {
   });
 });
 
-export const signupAdmin = asyncHandler(async (req, res) => {
+export const signupAdmin = asyncHandler(async (req, _res) => {
   const { ipAddress } = getClientMeta(req);
-  const user = await registerAdminAccount({
-    ...req.body,
-    ipAddress,
-  });
-
-  return sendCreated(res, {
-    message: "Administrator account registered. You can now sign in.",
-    data: { user },
-  });
+  await registerAdminAccount({ ipAddress });
 });
 
 export const refresh = asyncHandler(async (req, res) => {

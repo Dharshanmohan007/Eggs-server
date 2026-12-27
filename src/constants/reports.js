@@ -40,6 +40,7 @@ export const EXPORT_FORMATS = Object.freeze({
 export const EXPORT_FORMAT_LIST = Object.freeze(Object.values(EXPORT_FORMATS));
 
 export const REPORT_EXPORT_TYPES = Object.freeze({
+  ORDERS: "orders",
   DELIVERIES: "deliveries",
   SALES: "sales",
   PAYMENTS: "payments",

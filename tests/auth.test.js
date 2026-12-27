@@ -251,7 +251,7 @@ test("3. Invalid credentials return generic 401 message for wrong password or un
   assert.equal(unknownEmail.data.message, "Invalid email or password");
 });
 
-test("4. Public delivery signup is disabled; Admin self-registration activates ADMIN and blocks mass-assignment or duplicates", async () => {
+test("4. Public delivery and admin self-registrations are disabled cleanly without creating accounts", async () => {
   const removedDeliverySignup = await requestJson("/api/auth/signup/delivery", {
     method: "POST",
     body: {
@@ -275,7 +275,8 @@ test("4. Public delivery signup is disabled; Admin self-registration activates A
       role: "SUPER_ADMIN",
     },
   });
-  assert.equal(massAssignRes.response.status, 400);
+  assert.equal(massAssignRes.response.status, 403);
+  assert.equal(massAssignRes.data.error.code, "ADMIN_SIGNUP_DISABLED");
 
   const signupRes = await requestJson("/api/auth/signup/admin", {
     method: "POST",
@@ -287,45 +288,13 @@ test("4. Public delivery signup is disabled; Admin self-registration activates A
       confirmPassword: "Admin!Password1",
     },
   });
+  assert.equal(signupRes.response.status, 403);
+  assert.equal(signupRes.data.error.code, "ADMIN_SIGNUP_DISABLED");
 
-  assert.equal(signupRes.response.status, 201);
-  assert.equal(signupRes.data.data.user.role, "ADMIN");
-  assert.equal(signupRes.data.data.user.accountStatus, "ACTIVE");
-  assert.equal(signupRes.data.data.user.approvalStatus, "APPROVED");
-
-  const immediateAdminLogin = await requestJson("/api/auth/login", {
-    method: "POST",
-    body: {
-      email: "ops.admin@example.com",
-      password: "Admin!Password1",
-    },
+  const count = await User.countDocuments({
+    email: { $in: ["sneaky@example.com", "ops.admin@example.com"] },
   });
-  assert.equal(immediateAdminLogin.response.status, 200);
-  assert.equal(immediateAdminLogin.data.data.user.role, "ADMIN");
-
-  const dupEmailRes = await requestJson("/api/auth/signup/admin", {
-    method: "POST",
-    body: {
-      fullName: "Duplicate Email",
-      email: "ops.admin@example.com",
-      phone: "+919222222209",
-      password: "Admin!Password1",
-      confirmPassword: "Admin!Password1",
-    },
-  });
-  assert.equal(dupEmailRes.response.status, 409);
-
-  const dupPhoneRes = await requestJson("/api/auth/signup/admin", {
-    method: "POST",
-    body: {
-      fullName: "Duplicate Phone",
-      email: "other.admin@example.com",
-      phone: "+919222222202",
-      password: "Admin!Password1",
-      confirmPassword: "Admin!Password1",
-    },
-  });
-  assert.equal(dupPhoneRes.response.status, 409);
+  assert.equal(count, 0);
 });
 
 test("5. Pending account login is rejected without issuing cookies", async () => {
@@ -529,6 +498,58 @@ test("7. Admin invitation endpoints are removed; Admin creates delivery and staf
     },
   });
   assert.equal(staffCreatedDriver.response.status, 201);
+
+  // Regular ADMIN cannot create or suspend another ADMIN account (SUPER_ADMIN only)
+  const staffCreateAdminBlocked = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: staffAdminLogin.jar,
+    body: {
+      role: "ADMIN",
+      fullName: "Blocked Staff Admin",
+      email: "blocked.staff.admin@example.com",
+      phone: "+919333333307",
+      password: "Staff!Password2",
+    },
+  });
+  assert.equal(staffCreateAdminBlocked.response.status, 403);
+  assert.equal(staffCreateAdminBlocked.data.error.code, "SUPER_ADMIN_REQUIRED");
+
+  // SUPER_ADMIN creates a peer ADMIN; regular ADMIN cannot suspend peer ADMIN while SUPER_ADMIN can
+  const peerAdminRes = await requestJson("/api/admin/users", {
+    method: "POST",
+    jar: adminJar,
+    body: {
+      role: "ADMIN",
+      fullName: "Peer Staff Admin",
+      email: "peer.staff.admin@example.com",
+      phone: "+919333333308",
+      password: "Staff!Password2",
+      mustChangePassword: false,
+    },
+  });
+  assert.equal(peerAdminRes.response.status, 201);
+  const peerAdminId = peerAdminRes.data.data.user.id;
+
+  const staffSuspendAdminBlocked = await requestJson(
+    `/api/admin/users/${peerAdminId}/suspend`,
+    {
+      method: "PATCH",
+      jar: staffAdminLogin.jar,
+      body: { reason: "Lateral escalation check" },
+    }
+  );
+  assert.equal(staffSuspendAdminBlocked.response.status, 403);
+  assert.equal(staffSuspendAdminBlocked.data.error.code, "SUPER_ADMIN_REQUIRED");
+
+  const superSuspendAdminOk = await requestJson(
+    `/api/admin/users/${peerAdminId}/suspend`,
+    {
+      method: "PATCH",
+      jar: adminJar,
+      body: { reason: "Verified SUPER_ADMIN privilege boundary" },
+    }
+  );
+  assert.equal(superSuspendAdminOk.response.status, 200);
 });
 
 test("8. Refresh token rotation works and replay detection revokes token family", async () => {

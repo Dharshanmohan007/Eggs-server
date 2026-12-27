@@ -34,6 +34,18 @@ import {
   isRecoverableExpiryError,
   recordExpiryFailureMetadata,
 } from "./orderExpiryService.js";
+import {
+  buildAdminLinkedDeliverySummary,
+  buildShopkeeperBillingSummary,
+  loadAdminOrderDeliveryContext,
+  loadShopkeeperOrderDeliveryContext,
+  serializeShopSafeDriver,
+} from "./orderVisibilityHelpers.js";
+import {
+  istDateEndExclusiveToUtc,
+  istDateStartToUtc,
+  parseIstDateParts,
+} from "../utils/reportingDate.js";
 
 const computeCheckoutFingerprint = ({
   shopId,
@@ -82,7 +94,126 @@ const serializeOrderItem = (item) => ({
   lineTotalPaise: item.lineTotalPaise,
 });
 
-export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
+const sanitizeShopkeeperCancellationReason = (plain) => {
+  if (plain.orderStatus !== ORDER_STATUSES.CANCELLED) {
+    return "";
+  }
+  const isShopkeeperCancelled = (plain.statusHistory || []).some(
+    (entry) =>
+      entry.status === ORDER_STATUSES.CANCELLED &&
+      entry.source === ORDER_MUTATION_SOURCES.SHOPKEEPER_CANCEL
+  );
+  if (isShopkeeperCancelled) {
+    return plain.cancellationReason ?? "";
+  }
+  return "Order was cancelled prior to dispatch";
+};
+
+const sanitizeShopkeeperStatusHistoryReason = (entry) => {
+  if (entry.source === ORDER_MUTATION_SOURCES.DELIVERY_CREATED) {
+    return "Delivery created for order";
+  }
+  if (
+    entry.source === ORDER_MUTATION_SOURCES.DELIVERY_CANCELLED ||
+    (entry.status === ORDER_STATUSES.CANCELLED &&
+      entry.source !== ORDER_MUTATION_SOURCES.SHOPKEEPER_CANCEL)
+  ) {
+    return "Order was cancelled prior to dispatch";
+  }
+  return entry.reason ?? "";
+};
+
+const resolveLinkedDeliveryForOrder = (plain, options = {}) => {
+  const {
+    deliveryContext = null,
+    linkedDelivery = undefined,
+    driverDoc = undefined,
+    approvedRec = undefined,
+    verifiedPaidPaise = undefined,
+    paymentAgg = undefined,
+    enforceShopMatch = false,
+  } = options;
+
+  const linkedDeliveryId =
+    plain.linkedDelivery?._id?.toString?.() ||
+    plain.linkedDelivery?.toString?.() ||
+    null;
+
+  const candidateDelivery =
+    linkedDelivery !== undefined
+      ? linkedDelivery
+      : deliveryContext?.deliveryById?.get?.(linkedDeliveryId) ??
+        (plain.linkedDelivery &&
+        typeof plain.linkedDelivery === "object" &&
+        plain.linkedDelivery.deliveryReference
+          ? plain.linkedDelivery
+          : null);
+
+  let safeDelivery = candidateDelivery || null;
+  if (safeDelivery && enforceShopMatch) {
+    const orderShopIdStr =
+      plain.shop?._id?.toString?.() ||
+      plain.shop?.toString?.() ||
+      (plain.shop ? String(plain.shop) : null);
+    const deliveryShopIdStr =
+      safeDelivery.shop?._id?.toString?.() ||
+      safeDelivery.shop?.toString?.() ||
+      (safeDelivery.shop ? String(safeDelivery.shop) : null);
+    if (orderShopIdStr && deliveryShopIdStr && orderShopIdStr !== deliveryShopIdStr) {
+      safeDelivery = null;
+    }
+  }
+
+  const safeDeliveryIdStr =
+    safeDelivery?._id?.toString?.() || linkedDeliveryId;
+
+  const resolvedDriverDoc =
+    driverDoc !== undefined
+      ? driverDoc
+      : safeDelivery?.assignedDeliveryPersonnel &&
+        typeof safeDelivery.assignedDeliveryPersonnel === "object" &&
+        safeDelivery.assignedDeliveryPersonnel.fullName
+      ? safeDelivery.assignedDeliveryPersonnel
+      : deliveryContext?.driverById?.get?.(
+          safeDelivery?.assignedDeliveryPersonnel?.toString?.()
+        ) ?? null;
+
+  const resolvedApprovedRec =
+    approvedRec !== undefined
+      ? approvedRec
+      : safeDeliveryIdStr
+      ? deliveryContext?.approvedRecByDeliveryId?.get?.(safeDeliveryIdStr) ??
+        null
+      : null;
+
+  const resolvedVerifiedPaid =
+    verifiedPaidPaise !== undefined
+      ? verifiedPaidPaise
+      : safeDeliveryIdStr
+      ? deliveryContext?.verifiedPaidByDeliveryId?.get?.(safeDeliveryIdStr) ??
+        0
+      : 0;
+
+  const resolvedPaymentAgg =
+    paymentAgg !== undefined
+      ? paymentAgg
+      : safeDeliveryIdStr
+      ? deliveryContext?.paymentAggByDeliveryId?.get?.(safeDeliveryIdStr) ??
+        null
+      : null;
+
+  return {
+    linkedDeliveryId,
+    safeDelivery,
+    resolvedDriverDoc,
+    resolvedApprovedRec,
+    resolvedVerifiedPaid,
+    resolvedPaymentAgg,
+  };
+};
+
+export const serializeShopkeeperOrder = (doc, options = {}) => {
+  const { now = new Date() } = options;
   const plain = typeof doc.toObject === "function" ? doc.toObject() : doc;
   const reviewDeadlineMs = plain.reviewDeadline
     ? new Date(plain.reviewDeadline).getTime()
@@ -96,6 +227,17 @@ export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
   const effectiveStatus = isOverduePending
     ? OVERDUE_PENDING_EXPIRY_STATUS
     : plain.orderStatus;
+
+  const {
+    linkedDeliveryId,
+    safeDelivery,
+    resolvedDriverDoc,
+    resolvedApprovedRec,
+    resolvedVerifiedPaid,
+  } = resolveLinkedDeliveryForOrder(plain, {
+    ...options,
+    enforceShopMatch: true,
+  });
 
   return {
     id: plain._id.toString(),
@@ -114,7 +256,6 @@ export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
     currency: plain.currency || "INR",
     subtotalPaise: plain.subtotalPaise,
     totalPaise: plain.totalPaise,
-    priceChecksum: plain.priceChecksum,
     orderStatus: plain.orderStatus,
     effectiveStatus,
     reservationStatus: plain.reservationStatus,
@@ -125,16 +266,52 @@ export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
     submittedAt: plain.submittedAt,
     reviewDeadline: plain.reviewDeadline,
     approvedAt: plain.approvedAt ?? null,
+    linkedDelivery: linkedDeliveryId,
+    linkedDeliveryReference:
+      plain.linkedDeliveryReference ?? safeDelivery?.deliveryReference ?? null,
+    deliveryCreatedAt: plain.deliveryCreatedAt ?? null,
+    dispatchedAt: plain.dispatchedAt ?? null,
+    completedAt: plain.completedAt ?? null,
+    fulfillmentSummary: plain.fulfillmentSummary
+      ? {
+          outcome: plain.fulfillmentSummary.outcome,
+          dispatchedEggs: plain.fulfillmentSummary.dispatchedEggs,
+          deliveredEggs: plain.fulfillmentSummary.deliveredEggs,
+          undeliveredEggs: plain.fulfillmentSummary.undeliveredEggs,
+          damagedEggs: plain.fulfillmentSummary.damagedEggs,
+          billablePaise: plain.fulfillmentSummary.billablePaise,
+        }
+      : null,
+    linkedDeliverySummary: safeDelivery
+      ? {
+          deliveryReference: safeDelivery.deliveryReference,
+          deliveryStatus: safeDelivery.deliveryStatus,
+          assignmentStatus: safeDelivery.assignmentStatus,
+          assignedAt: safeDelivery.assignedAt ?? null,
+          acceptedAt: safeDelivery.acceptedAt ?? null,
+          dispatchedAt: safeDelivery.dispatchedAt ?? null,
+          startedAt: safeDelivery.startedAt ?? null,
+          reachedShopAt: safeDelivery.reachedShopAt ?? null,
+          completedAt: safeDelivery.completedAt ?? null,
+          cancelledAt: safeDelivery.cancelledAt ?? null,
+          driver: serializeShopSafeDriver(safeDelivery, resolvedDriverDoc),
+          billingSummary: buildShopkeeperBillingSummary({
+            delivery: safeDelivery,
+            approvedRec: resolvedApprovedRec,
+            verifiedPaidPaise: resolvedVerifiedPaid,
+          }),
+        }
+      : null,
     rejectedAt: plain.rejectedAt ?? null,
     cancelledAt: plain.cancelledAt ?? null,
     expiredAt: plain.expiredAt ?? null,
     rejectionReason: plain.rejectionReason ?? "",
-    cancellationReason: plain.cancellationReason ?? "",
+    cancellationReason: sanitizeShopkeeperCancellationReason(plain),
     statusHistory: (plain.statusHistory || []).map((entry) => ({
       status: entry.status,
       previousStatus: entry.previousStatus ?? null,
       changedByRole: entry.changedByRole,
-      reason: entry.reason ?? "",
+      reason: sanitizeShopkeeperStatusHistoryReason(entry),
       changedAt: entry.changedAt,
     })),
     createdAt: plain.createdAt,
@@ -142,7 +319,8 @@ export const serializeShopkeeperOrder = (doc, { now = new Date() } = {}) => {
   };
 };
 
-export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
+export const serializeAdminOrder = (doc, options = {}) => {
+  const { now = new Date() } = options;
   const plain = typeof doc.toObject === "function" ? doc.toObject() : doc;
   const reviewDeadlineMs = plain.reviewDeadline
     ? new Date(plain.reviewDeadline).getTime()
@@ -156,6 +334,17 @@ export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
   const effectiveStatus = isOverduePending
     ? OVERDUE_PENDING_EXPIRY_STATUS
     : plain.orderStatus;
+
+  const {
+    linkedDeliveryId,
+    safeDelivery,
+    resolvedDriverDoc,
+    resolvedApprovedRec,
+    resolvedPaymentAgg,
+  } = resolveLinkedDeliveryForOrder(plain, {
+    ...options,
+    enforceShopMatch: false,
+  });
 
   return {
     id: plain._id.toString(),
@@ -215,15 +404,21 @@ export const serializeAdminOrder = (doc, { now = new Date() } = {}) => {
     submittedAt: plain.submittedAt,
     reviewDeadline: plain.reviewDeadline,
     approvedAt: plain.approvedAt ?? null,
-    linkedDelivery:
-      plain.linkedDelivery?._id?.toString?.() ||
-      plain.linkedDelivery?.toString?.() ||
-      null,
+    linkedDelivery: linkedDeliveryId,
     linkedDeliveryReference: plain.linkedDeliveryReference ?? null,
     deliveryCreatedAt: plain.deliveryCreatedAt ?? null,
     dispatchedAt: plain.dispatchedAt ?? null,
     completedAt: plain.completedAt ?? null,
     fulfillmentSummary: plain.fulfillmentSummary || null,
+    linkedDeliverySummary: safeDelivery
+      ? buildAdminLinkedDeliverySummary({
+          delivery: safeDelivery,
+          driverDoc: resolvedDriverDoc,
+          approvedRec: resolvedApprovedRec,
+          paymentAgg: resolvedPaymentAgg,
+          now,
+        })
+      : null,
     rejectedAt: plain.rejectedAt ?? null,
     cancelledAt: plain.cancelledAt ?? null,
     expiredAt: plain.expiredAt ?? null,
@@ -294,8 +489,14 @@ export const checkoutCart = async ({
           "IDEMPOTENCY_KEY_REUSED"
         );
       }
+      const deliveryContext = existingPre.linkedDelivery
+        ? await loadShopkeeperOrderDeliveryContext(
+            [existingPre],
+            linkedShop._id
+          )
+        : null;
       return {
-        order: serializeShopkeeperOrder(existingPre),
+        order: serializeShopkeeperOrder(existingPre, { deliveryContext }),
         idempotentReplay: true,
       };
     }
@@ -332,8 +533,15 @@ export const checkoutCart = async ({
               "IDEMPOTENCY_KEY_REUSED"
             );
           }
+          const deliveryContext = existingInTx.linkedDelivery
+            ? await loadShopkeeperOrderDeliveryContext(
+                [existingInTx],
+                shop._id,
+                session
+              )
+            : null;
           return {
-            order: serializeShopkeeperOrder(existingInTx),
+            order: serializeShopkeeperOrder(existingInTx, { deliveryContext }),
             idempotentReplay: true,
           };
         }
@@ -620,8 +828,11 @@ export const listShopkeeperOrders = async ({ linkedShop, query = {} }) => {
   const queryNow = new Date();
   const filter = { shop: linkedShop._id };
   applyOrderListStatusFilter(filter, status, queryNow);
-  if (search) {
-    const regex = new RegExp(escapeRegex(search.trim()), "i");
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
+  const trimmedSearch = search?.trim();
+  if (trimmedSearch) {
+    const regex = new RegExp(escapeRegex(trimmedSearch), "i");
     filter.$or = [
       { orderReference: regex },
       { "items.itemName": regex },
@@ -629,23 +840,30 @@ export const listShopkeeperOrders = async ({ linkedShop, query = {} }) => {
     ];
   }
 
-  const skip = (page - 1) * limit;
+  const skip = (safePage - 1) * safeLimit;
   const [docs, totalItems] = await Promise.all([
     Order.find(filter)
       .sort({ submittedAt: -1, _id: -1 })
       .skip(skip)
-      .limit(limit)
+      .limit(safeLimit)
       .lean(),
     Order.countDocuments(filter),
   ]);
 
+  const deliveryContext = await loadShopkeeperOrderDeliveryContext(
+    docs,
+    linkedShop._id
+  );
+
   return {
-    orders: docs.map((doc) => serializeShopkeeperOrder(doc, { now: queryNow })),
+    orders: docs.map((doc) =>
+      serializeShopkeeperOrder(doc, { now: queryNow, deliveryContext })
+    ),
     pagination: {
-      page,
-      limit,
+      page: safePage,
+      limit: safeLimit,
       totalItems,
-      totalPages: Math.max(1, Math.ceil(totalItems / limit)),
+      totalPages: Math.max(1, Math.ceil(totalItems / safeLimit)),
     },
   };
 };
@@ -692,7 +910,15 @@ export const getShopkeeperOrderById = async ({ linkedShop, orderId }) => {
     }
   }
 
-  return serializeShopkeeperOrder(order, { now: new Date() });
+  const deliveryContext = await loadShopkeeperOrderDeliveryContext(
+    [order],
+    linkedShop._id
+  );
+
+  return serializeShopkeeperOrder(order, {
+    now: new Date(),
+    deliveryContext,
+  });
 };
 
 export const cancelShopkeeperOrder = async ({
@@ -894,8 +1120,25 @@ export const cancelShopkeeperOrder = async ({
   return result;
 };
 
+const ALLOWED_ADMIN_ORDER_DATE_FIELDS = Object.freeze({
+  submittedAt: "submittedAt",
+  dispatchedAt: "dispatchedAt",
+  completedAt: "completedAt",
+});
+
 export const listAdminOrders = async ({ query = {} }) => {
-  const { status, shopId, search, page = 1, limit = 20 } = query;
+  const {
+    status,
+    shopId,
+    search,
+    fulfillmentOutcome,
+    hasDelivery,
+    dateFrom,
+    dateTo,
+    dateField = "submittedAt",
+    page = 1,
+    limit = 20,
+  } = query;
 
   await expireOverduePendingOrders({
     shopId: shopId || null,
@@ -909,17 +1152,62 @@ export const listAdminOrders = async ({ query = {} }) => {
   if (shopId) {
     filter.shop = shopId;
   }
-  if (search) {
-    const regex = new RegExp(escapeRegex(search.trim()), "i");
+  if (fulfillmentOutcome) {
+    filter["fulfillmentSummary.outcome"] = fulfillmentOutcome;
+  }
+  if (hasDelivery === true || hasDelivery === "true") {
+    filter.linkedDelivery = { $type: "objectId" };
+  } else if (hasDelivery === false || hasDelivery === "false") {
+    filter.linkedDelivery = null;
+  }
+
+  if (dateFrom !== undefined || dateTo !== undefined) {
+    if (!dateFrom || !dateTo) {
+      throw AppError.badRequest(
+        "Both dateFrom and dateTo (YYYY-MM-DD) must be supplied together",
+        "INVALID_DATE_RANGE"
+      );
+    }
+    if (!parseIstDateParts(dateFrom) || !parseIstDateParts(dateTo)) {
+      throw AppError.badRequest(
+        "dateFrom and dateTo must be valid YYYY-MM-DD calendar dates",
+        "INVALID_DATE_RANGE"
+      );
+    }
+    const resolvedDateField = ALLOWED_ADMIN_ORDER_DATE_FIELDS[dateField];
+    if (!resolvedDateField) {
+      throw AppError.badRequest(
+        "Unsupported dateField filter",
+        "INVALID_DATE_FIELD"
+      );
+    }
+    const startUtc = istDateStartToUtc(dateFrom);
+    const endStartUtc = istDateStartToUtc(dateTo);
+    if (startUtc.getTime() > endStartUtc.getTime()) {
+      throw AppError.badRequest(
+        "dateFrom cannot be after dateTo",
+        "INVALID_DATE_RANGE"
+      );
+    }
+    const endExclusiveUtc = istDateEndExclusiveToUtc(dateTo);
+    filter[resolvedDateField] = { $gte: startUtc, $lt: endExclusiveUtc };
+  }
+
+  const trimmedSearch = search?.trim();
+  if (trimmedSearch) {
+    const regex = new RegExp(escapeRegex(trimmedSearch), "i");
     filter.$or = [
       { orderReference: regex },
+      { linkedDeliveryReference: regex },
       { "shopSnapshot.shopName": regex },
       { "shopSnapshot.city": regex },
       { "items.itemName": regex },
     ];
   }
 
-  const skip = (page - 1) * limit;
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
+  const skip = (safePage - 1) * safeLimit;
   const [docs, totalItems] = await Promise.all([
     Order.find(filter)
       .populate("shop", "shopName ownerName phone city status")
@@ -927,18 +1215,22 @@ export const listAdminOrders = async ({ query = {} }) => {
       .populate("reviewedBy", "fullName email")
       .sort({ submittedAt: -1, _id: -1 })
       .skip(skip)
-      .limit(limit)
+      .limit(safeLimit)
       .lean(),
     Order.countDocuments(filter),
   ]);
 
+  const deliveryContext = await loadAdminOrderDeliveryContext(docs);
+
   return {
-    orders: docs.map((doc) => serializeAdminOrder(doc, { now: queryNow })),
+    orders: docs.map((doc) =>
+      serializeAdminOrder(doc, { now: queryNow, deliveryContext })
+    ),
     pagination: {
-      page,
-      limit,
+      page: safePage,
+      limit: safeLimit,
       totalItems,
-      totalPages: Math.max(1, Math.ceil(totalItems / limit)),
+      totalPages: Math.max(1, Math.ceil(totalItems / safeLimit)),
     },
   };
 };
@@ -978,7 +1270,12 @@ export const getAdminOrderById = async ({ orderId }) => {
     }
   }
 
-  return serializeAdminOrder(doc, { now: new Date() });
+  const deliveryContext = await loadAdminOrderDeliveryContext([doc]);
+
+  return serializeAdminOrder(doc, {
+    now: new Date(),
+    deliveryContext,
+  });
 };
 
 export const approveAdminOrder = async ({

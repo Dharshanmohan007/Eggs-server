@@ -11,15 +11,46 @@ import Shop from "../models/Shop.js";
 import User from "../models/User.js";
 import AppError from "../utils/AppError.js";
 import { escapeRegex } from "../utils/duration.js";
+import logger from "../utils/logger.js";
 import { recordAuditLog } from "./auditService.js";
 import { serializeUser } from "./authService.js";
 import { createNotification } from "./notificationService.js";
 
 const assertAdminCanManageTarget = (actingUser, targetUser) => {
   if (targetUser.role === ROLES.SUPER_ADMIN) {
+    logger.warn(
+      {
+        event: "PRIVILEGE_BOUNDARY_DENIED",
+        actingUserId: actingUser._id?.toString(),
+        actingRole: actingUser.role,
+        targetUserId: targetUser._id?.toString(),
+        targetRole: targetUser.role,
+      },
+      "Blocked attempt to modify SUPER_ADMIN account"
+    );
     throw AppError.forbidden(
       "Primary system administrator accounts cannot be modified through this endpoint",
       "FORBIDDEN"
+    );
+  }
+
+  if (
+    targetUser.role === ROLES.ADMIN &&
+    actingUser.role !== ROLES.SUPER_ADMIN
+  ) {
+    logger.warn(
+      {
+        event: "PRIVILEGE_BOUNDARY_DENIED",
+        actingUserId: actingUser._id?.toString(),
+        actingRole: actingUser.role,
+        targetUserId: targetUser._id?.toString(),
+        targetRole: targetUser.role,
+      },
+      "Blocked non-SUPER_ADMIN attempt to manage ADMIN account"
+    );
+    throw AppError.forbidden(
+      "Only the primary system administrator (SUPER_ADMIN) can manage administrator accounts",
+      "SUPER_ADMIN_REQUIRED"
     );
   }
 };
@@ -43,6 +74,23 @@ export const createUserByAdmin = async ({
     throw AppError.forbidden(
       "Only DELIVERY_PERSONNEL or ADMIN accounts can be created here",
       "FORBIDDEN"
+    );
+  }
+
+  if (role === ROLES.ADMIN && actingUser.role !== ROLES.SUPER_ADMIN) {
+    logger.warn(
+      {
+        event: "PRIVILEGE_BOUNDARY_DENIED",
+        actingUserId: actingUser._id?.toString(),
+        actingRole: actingUser.role,
+        targetRole: role,
+        ipAddress,
+      },
+      "Blocked non-SUPER_ADMIN attempt to create ADMIN account"
+    );
+    throw AppError.forbidden(
+      "Only the primary system administrator (SUPER_ADMIN) can create administrator accounts",
+      "SUPER_ADMIN_REQUIRED"
     );
   }
 

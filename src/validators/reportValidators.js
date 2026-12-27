@@ -9,6 +9,10 @@ import {
 } from "../constants/delivery.js";
 import { INVENTORY_MOVEMENT_TYPES } from "../constants/inventory.js";
 import {
+  ORDER_FULFILLMENT_OUTCOME_LIST,
+  ORDER_STATUS_LIST,
+} from "../constants/order.js";
+import {
   DATE_PRESETS,
   DATE_PRESET_LIST,
   DISCREPANCY_FILTER_LIST,
@@ -21,7 +25,7 @@ import {
   SALES_GRANULARITIES,
   SALES_GRANULARITY_LIST,
 } from "../constants/reports.js";
-import { parseIstDateParts } from "../utils/reportingDate.js";
+import { istDateStartToUtc, parseIstDateParts } from "../utils/reportingDate.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 const objectIdSchema = (label) =>
@@ -33,6 +37,15 @@ const optionalDateStrSchema = (label) =>
     .trim()
     .refine((val) => !val || Boolean(parseIstDateParts(val)), {
       message: `${label} must be a valid YYYY-MM-DD date`,
+    })
+    .optional();
+
+const strictIstDateStrSchema = (label) =>
+  z
+    .string()
+    .trim()
+    .refine((val) => Boolean(parseIstDateParts(val)), {
+      message: `${label} must be a valid YYYY-MM-DD calendar date`,
     })
     .optional();
 
@@ -50,14 +63,56 @@ const validateDateRules = (data, ctx) => {
       message: "Both startDate and endDate must be supplied together",
     });
   }
+  if (Boolean(data.dateFrom) !== Boolean(data.dateTo)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["dateFrom"],
+      message: "Both dateFrom and dateTo must be supplied together",
+    });
+  }
+  if ((data.startDate || data.endDate) && (data.dateFrom || data.dateTo)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["dateFrom"],
+      message: "Provide either startDate/endDate or dateFrom/dateTo, not both",
+    });
+  }
   if (
     data.datePreset === DATE_PRESETS.CUSTOM &&
-    (!data.startDate || !data.endDate)
+    !((data.startDate && data.endDate) || (data.dateFrom && data.dateTo))
   ) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ["datePreset"],
       message: "CUSTOM date preset requires both startDate and endDate",
+    });
+  }
+  if (
+    data.dateFrom &&
+    data.dateTo &&
+    parseIstDateParts(data.dateFrom) &&
+    parseIstDateParts(data.dateTo) &&
+    istDateStartToUtc(data.dateFrom).getTime() >
+      istDateStartToUtc(data.dateTo).getTime()
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["dateFrom"],
+      message: "dateFrom cannot be after dateTo",
+    });
+  }
+  if (
+    data.startDate &&
+    data.endDate &&
+    parseIstDateParts(data.startDate) &&
+    parseIstDateParts(data.endDate) &&
+    istDateStartToUtc(data.startDate).getTime() >
+      istDateStartToUtc(data.endDate).getTime()
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["startDate"],
+      message: "startDate cannot be after endDate",
     });
   }
 };
@@ -287,6 +342,40 @@ export const personnelPerformanceQuerySchema = z
   .strict()
   .superRefine(validateDateRules);
 
+export const ordersReportQuerySchema = z
+  .object({
+    ...dateFieldsShape,
+    dateFrom: strictIstDateStrSchema("dateFrom"),
+    dateTo: strictIstDateStrSchema("dateTo"),
+    dateField: z
+      .enum(["submittedAt", "dispatchedAt", "completedAt"])
+      .optional()
+      .default("submittedAt"),
+    shopId: objectIdSchema("shop ID").optional(),
+    orderStatus: z.enum(ORDER_STATUS_LIST).optional(),
+    fulfillmentOutcome: z.enum(ORDER_FULFILLMENT_OUTCOME_LIST).optional(),
+    hasDelivery: z
+      .union([z.boolean(), z.enum(["true", "false"])])
+      .transform((val) => val === true || val === "true")
+      .optional(),
+    search: z.string().trim().max(100).optional(),
+    ...paginationAndSort(
+      [
+        "submittedAt",
+        "approvedAt",
+        "deliveryCreatedAt",
+        "dispatchedAt",
+        "completedAt",
+        "orderReference",
+        "totalBaseEggs",
+        "totalPaise",
+      ],
+      "submittedAt"
+    ),
+  })
+  .strict()
+  .superRefine(validateDateRules);
+
 export const exportParamsSchema = z
   .object({
     reportType: z.enum(REPORT_EXPORT_TYPE_LIST),
@@ -297,11 +386,22 @@ export const exportQuerySchema = z
   .object({
     format: z.enum(EXPORT_FORMAT_LIST).optional().default(EXPORT_FORMATS.CSV),
     ...dateFieldsShape,
+    dateFrom: strictIstDateStrSchema("dateFrom"),
+    dateTo: strictIstDateStrSchema("dateTo"),
+    dateField: z
+      .enum(["submittedAt", "dispatchedAt", "completedAt"])
+      .optional(),
     shopId: objectIdSchema("shop ID").optional(),
     deliveryPersonnelId: objectIdSchema("delivery personnel ID").optional(),
     inventoryItemId: objectIdSchema("inventory product ID").optional(),
     actorId: objectIdSchema("actor user ID").optional(),
     eggType: z.string().trim().max(60).optional(),
+    orderStatus: z.enum(ORDER_STATUS_LIST).optional(),
+    fulfillmentOutcome: z.enum(ORDER_FULFILLMENT_OUTCOME_LIST).optional(),
+    hasDelivery: z
+      .union([z.boolean(), z.enum(["true", "false"])])
+      .transform((val) => val === true || val === "true")
+      .optional(),
     deliveryStatus: z.enum(DELIVERY_STATUS_LIST).optional(),
     reconciliationStatus: z.enum(RECONCILIATION_STATUS_LIST).optional(),
     returnStatus: z.enum(RETURN_STATUS_LIST).optional(),

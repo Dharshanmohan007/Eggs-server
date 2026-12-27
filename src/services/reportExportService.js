@@ -1,4 +1,3 @@
-import ExcelJS from "exceljs";
 import {
   EXPORT_FORMATS,
   MAX_EXPORT_ROWS,
@@ -8,6 +7,7 @@ import {
 import AppError from "../utils/AppError.js";
 import { formatPaiseToInr } from "../utils/currency.js";
 import { formatIstDateTime } from "../utils/reportingDate.js";
+import { buildReportXlsxBuffer } from "../utils/xlsxWriter.js";
 import {
   getDeliveriesReport,
   getPaymentReconciliationReport,
@@ -22,6 +22,7 @@ import {
   getReturnsDiscrepancyReport,
   getShopPerformanceReport,
 } from "./reportOperationsService.js";
+import { getOrdersReport } from "./orderReportService.js";
 
 const FORMULA_TRIGGER_REGEX = /^[\s\u0000-\u001F]*[=+\-@\t\r]/;
 
@@ -54,6 +55,62 @@ const formatNullablePaise = (paise) =>
   paise === null || paise === undefined ? "" : paise;
 
 const REPORT_EXPORT_SPECS = {
+  [REPORT_EXPORT_TYPES.ORDERS]: {
+    title: "Green Valley Eggs — Shop Order Operations Report",
+    filenamePrefix: "orders-report",
+    columns: [
+      { header: "Order Ref", key: "orderReference", width: 18, type: "text" },
+      { header: "Order Date (IST)", key: "submittedAtIst", width: 24, type: "text" },
+      { header: "Shop Name", key: "shopName", width: 24, type: "text" },
+      { header: "Shop City", key: "shopCity", width: 16, type: "text" },
+      { header: "Order Status", key: "orderStatus", width: 18, type: "text" },
+      { header: "Item Summary", key: "itemsSummary", width: 32, type: "text" },
+      { header: "Ordered Qty (Eggs)", key: "totalBaseEggs", width: 16, type: "int" },
+      { header: "Order Estimate (Paise)", key: "orderEstimatePaise", width: 18, type: "int" },
+      { header: "Order Estimate (INR)", key: "orderEstimateInr", width: 18, type: "text" },
+      { header: "Fulfillment Outcome", key: "fulfillmentOutcome", width: 18, type: "text" },
+      { header: "Dispatched Eggs", key: "dispatchedEggs", width: 16, type: "int" },
+      { header: "Delivered Eggs", key: "deliveredEggs", width: 16, type: "int" },
+      { header: "Undelivered Eggs", key: "undeliveredEggs", width: 16, type: "int" },
+      { header: "Damaged Eggs", key: "damagedEggs", width: 14, type: "int" },
+      { header: "Linked Delivery Ref", key: "linkedDeliveryReference", width: 18, type: "text" },
+      { header: "Delivery Status", key: "deliveryStatus", width: 16, type: "text" },
+      { header: "Delivery Created (IST)", key: "deliveryCreatedAtIst", width: 24, type: "text" },
+      { header: "Dispatched (IST)", key: "dispatchedAtIst", width: 24, type: "text" },
+      { header: "Completed (IST)", key: "completedAtIst", width: 24, type: "text" },
+      { header: "Auth Billable (Paise)", key: "billablePaise", width: 18, type: "int" },
+      { header: "Auth Billable (INR)", key: "billableInr", width: 18, type: "text" },
+      { header: "Verified Paid (Paise)", key: "verifiedPaidPaise", width: 18, type: "int" },
+      { header: "Verified Paid (INR)", key: "verifiedPaidInr", width: 18, type: "text" },
+      { header: "Outstanding (Paise)", key: "outstandingPaise", width: 18, type: "int" },
+      { header: "Outstanding (INR)", key: "outstandingInr", width: 18, type: "text" },
+      { header: "Payment Status", key: "paymentStatus", width: 20, type: "text" },
+    ],
+    mapRow: (r) => ({
+      ...r,
+      submittedAtIst: formatIstDateTime(r.submittedAt),
+      orderEstimateInr: formatPaiseToInr(r.orderEstimatePaise),
+      fulfillmentOutcome: r.fulfillmentOutcome || "",
+      dispatchedEggs: r.fulfillmentSummary?.dispatchedEggs ?? "",
+      deliveredEggs: r.fulfillmentSummary?.deliveredEggs ?? "",
+      undeliveredEggs: r.fulfillmentSummary?.undeliveredEggs ?? "",
+      damagedEggs: r.fulfillmentSummary?.damagedEggs ?? "",
+      linkedDeliveryReference: r.linkedDeliveryReference || "",
+      deliveryStatus: r.deliveryStatus || "",
+      deliveryCreatedAtIst: formatIstDateTime(r.deliveryCreatedAt),
+      dispatchedAtIst: formatIstDateTime(r.dispatchedAt),
+      completedAtIst: formatIstDateTime(r.completedAt),
+      billablePaise: formatNullablePaise(r.billablePaise),
+      billableInr: formatPaiseToInr(r.billablePaise),
+      verifiedPaidPaise: r.linkedDeliveryId ? r.verifiedPaidPaise ?? 0 : "",
+      verifiedPaidInr: r.linkedDeliveryId
+        ? formatPaiseToInr(r.verifiedPaidPaise ?? 0)
+        : "",
+      outstandingPaise: formatNullablePaise(r.outstandingPaise),
+      outstandingInr: formatPaiseToInr(r.outstandingPaise),
+      paymentStatus: r.paymentStatus || "",
+    }),
+  },
   [REPORT_EXPORT_TYPES.DELIVERIES]: {
     title: "Green Valley Eggs — Delivery Operations Report",
     filenamePrefix: "delivery-report",
@@ -349,6 +406,12 @@ REPORT_EXPORT_SPECS[REPORT_EXPORT_TYPES.DISCREPANCIES] =
 
 const resolveExportRowsAndRange = async (reportType, query) => {
   switch (reportType) {
+    case REPORT_EXPORT_TYPES.ORDERS: {
+      const data = await getOrdersReport(query, {
+        unpaginatedLimit: MAX_EXPORT_ROWS,
+      });
+      return { dateRange: data.dateRange, rows: data.rows };
+    }
     case REPORT_EXPORT_TYPES.DELIVERIES: {
       const data = await getDeliveriesReport(query, {
         unpaginatedLimit: MAX_EXPORT_ROWS,
@@ -483,52 +546,9 @@ export const streamReportExport = async ({ reportType, query, res }) => {
       `attachment; filename="${safeFileBase}.xlsx"`
     );
 
-    const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
-      stream: res,
-      useStyles: true,
-      useSharedStrings: false,
-    });
-
-    const sheet = workbook.addWorksheet("Report", {
-      views: [{ state: "frozen", ySplit: 5 }],
-    });
-
-    sheet.columns = spec.columns.map((c) => ({
-      key: c.key,
-      width: c.width,
-    }));
-
-    const titleRow = sheet.addRow([sanitizeSpreadsheetText(spec.title)]);
-    titleRow.font = { bold: true, size: 13 };
-    titleRow.commit();
-
-    const metaRow = sheet.addRow([
-      "Generated At:",
-      generatedIst,
-      "Date Range:",
-      dateRangeLabel,
-      "Row Count:",
-      rows.length,
-    ]);
-    metaRow.font = { size: 10, italic: true };
-    metaRow.commit();
-
-    sheet.addRow([]).commit();
-
-    const headerRow = sheet.addRow(spec.columns.map((c) => c.header));
-    headerRow.eachCell((cell) => {
-      cell.font = { bold: true, color: { argb: "FFFFFFFF" } };
-      cell.fill = {
-        type: "pattern",
-        pattern: "solid",
-        fgColor: { argb: "FF226A21" },
-      };
-    });
-    headerRow.commit();
-
-    for (const rawRow of rows) {
+    const dataRows = rows.map((rawRow) => {
       const mapped = spec.mapRow(rawRow);
-      const values = spec.columns.map((col) => {
+      return spec.columns.map((col) => {
         const val = mapped[col.key];
         if (val === null || val === undefined || val === "") return "";
         if (
@@ -541,17 +561,28 @@ export const streamReportExport = async ({ reportType, query, res }) => {
         }
         return sanitizeSpreadsheetText(val);
       });
-      const dataRow = sheet.addRow(values);
-      spec.columns.forEach((col, idx) => {
-        if (col.type === "int" && typeof values[idx] === "number") {
-          dataRow.getCell(idx + 1).numFmt = "#,##0";
-        }
-      });
-      dataRow.commit();
-    }
+    });
 
-    sheet.commit();
-    await workbook.commit();
+    const xlsxBuffer = buildReportXlsxBuffer({
+      sheetName: "Report",
+      frozenRows: 5,
+      columns: spec.columns,
+      title: sanitizeSpreadsheetText(spec.title),
+      metaValues: [
+        "Generated At:",
+        generatedIst,
+        "Date Range:",
+        dateRangeLabel,
+        "Row Count:",
+        rows.length,
+      ],
+      headerValues: spec.columns.map((c) => c.header),
+      dataRows,
+    });
+
+    await new Promise((resolve) => {
+      res.end(xlsxBuffer, resolve);
+    });
     return { exportedCount: rows.length, format };
   }
 

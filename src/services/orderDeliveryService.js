@@ -10,6 +10,7 @@ import {
   ASSIGNMENT_STATUSES,
   DELIVERY_STATUSES,
   PRICE_SOURCE_LIST,
+  RECONCILIATION_STATUSES,
   RESERVATION_STATUSES,
 } from "../constants/delivery.js";
 import {
@@ -44,6 +45,7 @@ import {
 import { runTransaction } from "./inventoryService.js";
 import { createNotification, notifyActiveAdmins } from "./notificationService.js";
 import { loadPopulatedAdminOrder, serializeAdminOrder } from "./orderService.js";
+import { loadAdminOrderDeliveryContext } from "./orderVisibilityHelpers.js";
 
 const ORDER_RELEASE_MOVEMENT_TYPES = Object.freeze([
   INVENTORY_MOVEMENT_TYPES.ORDER_CANCELLATION_RELEASE,
@@ -435,8 +437,18 @@ const loadReplayDocuments = async ({
   if (!populatedDelivery || !populatedOrder) {
     return null;
   }
+  const deliveryContext =
+    populatedDelivery.reconciliationStatus === RECONCILIATION_STATUSES.APPROVED
+      ? await loadAdminOrderDeliveryContext([populatedOrder], session)
+      : null;
+
   return {
-    order: serializeAdminOrder(populatedOrder, { now }),
+    order: serializeAdminOrder(populatedOrder, {
+      now,
+      ...(deliveryContext
+        ? { deliveryContext }
+        : { linkedDelivery: populatedDelivery }),
+    }),
     delivery: serializeDelivery(populatedDelivery, { now }),
     idempotentReplay: true,
   };
@@ -895,7 +907,10 @@ export const createDeliveryFromOrder = async ({
       const populatedOrder = await loadPopulatedAdminOrder(order._id, session);
 
       return {
-        order: serializeAdminOrder(populatedOrder, { now: txNow }),
+        order: serializeAdminOrder(populatedOrder, {
+          now: txNow,
+          linkedDelivery: populatedDelivery,
+        }),
         delivery: serializeDelivery(populatedDelivery, { now: txNow }),
         idempotentReplay: false,
       };

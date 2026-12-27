@@ -13,6 +13,7 @@ import {
   ASSIGNMENT_STATUSES,
   canTransitionAssignmentStatus,
   canTransitionDeliveryStatus,
+  DELIVERY_ORIGIN_TYPES,
   DELIVERY_STATUSES,
   RESERVATION_STATUSES,
   RETURN_STATUSES,
@@ -385,6 +386,7 @@ export const listDeliveries = async ({
   returnStatus,
   shopId,
   deliveryPersonnelId,
+  originType,
   expiredOnly,
   search,
   page = 1,
@@ -398,6 +400,12 @@ export const listDeliveries = async ({
   if (shopId) filter.shop = shopId;
   if (deliveryPersonnelId) filter.assignedDeliveryPersonnel = deliveryPersonnelId;
 
+  if (originType === DELIVERY_ORIGIN_TYPES.ORDER) {
+    filter.sourceOrder = { $type: "objectId" };
+  } else if (originType === DELIVERY_ORIGIN_TYPES.MANUAL) {
+    filter.sourceOrder = null;
+  }
+
   if (expiredOnly === "true") {
     const now = new Date();
     filter.$or = [
@@ -409,10 +417,12 @@ export const listDeliveries = async ({
     ];
   }
 
-  if (search) {
-    const pattern = new RegExp(escapeRegex(search), "i");
+  const trimmedSearch = search?.trim();
+  if (trimmedSearch) {
+    const pattern = new RegExp(escapeRegex(trimmedSearch), "i");
     const searchClauses = [
       { deliveryReference: pattern },
+      { sourceOrderReference: pattern },
       { "shopSnapshot.shopName": pattern },
       { "shopSnapshot.phone": pattern },
       { "shopSnapshot.city": pattern },

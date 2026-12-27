@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { ORDER_LIST_FILTER_STATUS_LIST } from "../constants/order.js";
+import {
+  ORDER_FULFILLMENT_OUTCOME_LIST,
+  ORDER_LIST_FILTER_STATUS_LIST,
+} from "../constants/order.js";
+import { istDateStartToUtc, parseIstDateParts } from "../utils/reportingDate.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 const objectIdSchema = (label) =>
@@ -75,15 +79,57 @@ export const cancelOrderSchema = z.preprocess(
     .strict()
 );
 
+const istDateStringSchema = (label) =>
+  z
+    .string()
+    .trim()
+    .refine((val) => Boolean(parseIstDateParts(val)), {
+      message: `${label} must be a valid calendar date in YYYY-MM-DD format`,
+    });
+
 export const adminOrderListQuerySchema = z
   .object({
     status: z.enum(ORDER_LIST_FILTER_STATUS_LIST).optional(),
     shopId: objectIdSchema("shop ID").optional(),
     search: z.string().trim().max(100).optional(),
+    fulfillmentOutcome: z.enum(ORDER_FULFILLMENT_OUTCOME_LIST).optional(),
+    hasDelivery: z
+      .union([z.boolean(), z.enum(["true", "false"])])
+      .transform((val) => val === true || val === "true")
+      .optional(),
+    dateFrom: istDateStringSchema("dateFrom").optional(),
+    dateTo: istDateStringSchema("dateTo").optional(),
+    dateField: z
+      .enum(["submittedAt", "dispatchedAt", "completedAt"])
+      .optional()
+      .default("submittedAt"),
     page: paginationInt(1, 10000),
     limit: paginationInt(20, 100),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (Boolean(data.dateFrom) !== Boolean(data.dateTo)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["dateFrom"],
+        message: "Both dateFrom and dateTo must be provided together",
+      });
+      return;
+    }
+
+    if (
+      data.dateFrom &&
+      data.dateTo &&
+      istDateStartToUtc(data.dateFrom).getTime() >
+        istDateStartToUtc(data.dateTo).getTime()
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["dateFrom"],
+        message: "dateFrom cannot be after dateTo",
+      });
+    }
+  });
 
 export const approveOrderSchema = z.preprocess(
   (value) => (value === undefined ? {} : value),

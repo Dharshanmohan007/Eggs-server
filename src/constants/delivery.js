@@ -101,6 +101,15 @@ export const ASSIGNMENT_STATUS_LIST = Object.freeze(
   Object.values(ASSIGNMENT_STATUSES)
 );
 
+export const DELIVERY_ORIGIN_TYPES = Object.freeze({
+  ORDER: "ORDER",
+  MANUAL: "MANUAL",
+});
+
+export const DELIVERY_ORIGIN_TYPE_LIST = Object.freeze(
+  Object.values(DELIVERY_ORIGIN_TYPES)
+);
+
 export const RESERVATION_STATUSES = Object.freeze({
   NONE: "NONE",
   RESERVED: "RESERVED",

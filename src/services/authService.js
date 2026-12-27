@@ -12,6 +12,7 @@ import Shop from "../models/Shop.js";
 import User, { BCRYPT_SALT_ROUNDS } from "../models/User.js";
 import AppError from "../utils/AppError.js";
 import { parseDurationMs } from "../utils/duration.js";
+import logger from "../utils/logger.js";
 import {
   generateOpaqueToken,
   hashToken,
@@ -204,51 +205,15 @@ export const loginUser = async ({
   };
 };
 
-export const registerAdminAccount = async ({
-  fullName,
-  email,
-  phone,
-  password,
-  ipAddress = null,
-}) => {
-  const existing = await User.findOne({
-    $or: [{ email }, { phone }],
-  })
-    .select("_id")
-    .lean();
-
-  if (existing) {
-    throw AppError.conflict(
-      "An account with this email or phone number already exists",
-      "DUPLICATE_USER"
-    );
-  }
-
-  const createdAdmin = await User.create({
-    fullName,
-    email,
-    phone,
-    password,
-    role: ROLES.ADMIN,
-    accountStatus: ACCOUNT_STATUSES.ACTIVE,
-    approvalStatus: APPROVAL_STATUSES.APPROVED,
-    approvedAt: new Date(),
-    availabilityStatus: DELIVERY_AVAILABILITY.INACTIVE,
-    mustChangePassword: false,
-  });
-
-  await recordAuditLog({
-    userId: createdAdmin._id,
-    action: "REGISTER_ADMIN",
-    module: "AUTH",
-    entityType: "User",
-    entityId: createdAdmin._id,
-    description: "Administrator account registered and activated",
-    metadata: { email: createdAdmin.email, role: createdAdmin.role },
-    ipAddress,
-  });
-
-  return serializeUser(createdAdmin);
+export const registerAdminAccount = async ({ ipAddress = null } = {}) => {
+  logger.warn(
+    { event: "ADMIN_SIGNUP_DISABLED", ipAddress },
+    "Blocked attempt to access disabled public administrator self-registration"
+  );
+  throw AppError.forbidden(
+    "Public administrator self-registration is disabled. Administrator accounts must be provisioned internally by SUPER_ADMIN.",
+    "ADMIN_SIGNUP_DISABLED"
+  );
 };
 
 export const refreshUserSession = async ({

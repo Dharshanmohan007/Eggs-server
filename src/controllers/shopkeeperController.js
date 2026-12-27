@@ -31,6 +31,7 @@ export const getShopkeeperDashboard = asyncHandler(async (req, res) => {
       shop: result.shop,
       shopStatusInfo: result.shopStatusInfo,
       summary: result.summary,
+      orderSummary: result.orderSummary,
       deliveries: result.deliveries,
     },
     meta: { pagination: result.pagination },

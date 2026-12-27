@@ -244,7 +244,7 @@ test("DELIVERY_PERSONNEL cannot access admin personnel management endpoints", as
   assert.equal(detailBlocked.response.status, 403);
 });
 
-test("ADMIN has full operational access to manage admins and delivery personnel without modifying primary SUPER_ADMIN", async () => {
+test("ADMIN can manage delivery personnel while SUPER_ADMIN exclusively manages ADMIN accounts", async () => {
   // Staff ADMIN cannot suspend primary SUPER_ADMIN
   const suspendSuperBlocked = await requestJson(
     `/api/admin/users/${superAdminId}/suspend`,
@@ -256,15 +256,23 @@ test("ADMIN has full operational access to manage admins and delivery personnel 
   );
   assert.equal(suspendSuperBlocked.response.status, 403);
 
-  // Full-access ADMIN can approve another ADMIN account
-  const approveAdminAllowed = await requestJson(
+  // Staff ADMIN cannot approve, reject, suspend, or reactivate another ADMIN account
+  const approveAdminBlocked = await requestJson(
     `/api/admin/users/${otherAdminId}/approve`,
     { method: "PATCH", jar: staffAdminJar }
+  );
+  assert.equal(approveAdminBlocked.response.status, 403);
+  assert.equal(approveAdminBlocked.data.error.code, "SUPER_ADMIN_REQUIRED");
+
+  // SUPER_ADMIN can approve, suspend, and reactivate an ADMIN account
+  const approveAdminAllowed = await requestJson(
+    `/api/admin/users/${otherAdminId}/approve`,
+    { method: "PATCH", jar: adminJar }
   );
   assert.equal(approveAdminAllowed.response.status, 200);
   assert.equal(approveAdminAllowed.data.data.user.accountStatus, "ACTIVE");
 
-  // Full-access ADMIN can suspend and reactivate DELIVERY_PERSONNEL
+  // Staff ADMIN remains permitted to suspend and reactivate DELIVERY_PERSONNEL
   const suspendDriver = await requestJson(
     `/api/admin/users/${targetDriverId}/suspend`,
     {
